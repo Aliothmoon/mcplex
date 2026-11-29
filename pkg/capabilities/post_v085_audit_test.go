@@ -791,6 +791,14 @@ func TestSearchGlobBasenamePushdownSoftBudgetAndBoundedWalk(t *testing.T) {
 	if !ok || len(arr) != 1 || arr[0] != "app/build/intermediates/jni/arm64-v8a/libdemo.so" {
 		t.Fatalf("unexpected search.glob result: %#v", res.Value)
 	}
+
+	// 5. Verify the exact same scoped glob also succeeds when ripgrep (rg) is NOT installed (CI / Go walker fallback)
+	noRgBinder := &FSSearchBinder{Policy: pol}
+	noRgBinder.hasRg.Do(func() {}) // leave rgBin empty to force walkFilesParallelBounded
+	noRgFiles, noRgTotal, _, noRgErr := noRgBinder.runGlobSearch(context.Background(), ws, filepath.Join(ws, "app"), "**/*.so", 50)
+	if noRgErr != nil || noRgTotal != 1 || !reflect.DeepEqual(noRgFiles, []string{"app/build/intermediates/jni/arm64-v8a/libdemo.so"}) {
+		t.Fatalf("expected no-rg search.glob(**/*.so, { path: app }) to find build artifact, got files=%#v total=%d err=%v", noRgFiles, noRgTotal, noRgErr)
+	}
 }
 
 func TestMCPBridgeStdioInitFailureDoesNotDuplicateStderr(t *testing.T) {

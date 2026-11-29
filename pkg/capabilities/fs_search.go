@@ -1423,19 +1423,19 @@ func (b *FSSearchBinder) runGlobSearch(ctx context.Context, workspaceCwd, search
 				return candidateSet{files: rgFiles, unchecked: true}, !noIgnore, prefixes, len(baseGlobs) > 0, truncated
 			}
 		}
-		walked, truncated := walkFilesParallelBounded(scanCtx, b.Policy, workspaceCwd, targetDirs, !touchesSkipped && !forceNoIgnore, maxGlobWalkEntries)
+		skipStd := !touchesSkipped && !forceNoIgnore
+		walked, truncated := walkFilesParallelBounded(scanCtx, b.Policy, workspaceCwd, targetDirs, skipStd, maxGlobWalkEntries)
 		if len(directFiles) > 0 {
 			walked = append(walked, directFiles...)
 		}
-		return candidateSet{files: walked, unchecked: false}, false, prefixes, false, truncated
+		return candidateSet{files: walked, unchecked: false}, skipStd, prefixes, false, truncated
 	}
 
-	allFiles, usedRgWithIgnore, exactPrefixes, usedBaseGlobs, scanTruncated := collectForGlob(exactGlob, false)
+	allFiles, usedFilteredScan, exactPrefixes, usedBaseGlobs, scanTruncated := collectForGlob(exactGlob, false)
 	exact := matchFiles(allFiles, exactGlob)
-	// If `rg --files` skipped a directory with inner `.ignore`/`*` rules (e.g. `build/.ignore` or `out/staging/**/*`)
-	// when the caller explicitly scoped `path` or a literal prefix, retry with `--no-ignore` (still using fast `rg`
-	// + basename pushdown and sharing the same soft scan budget!).
-	if len(exact) == 0 && !scanTruncated && scanCtx.Err() == nil && usedRgWithIgnore && (explicitSubPath || rootTouchesSkipped || !(len(exactPrefixes) == 1 && exactPrefixes[0] == "")) {
+	// If Pass 1 skipped ignored/standard build directories (via `rg` `.ignore` rules or Go walker `skippedWalkDirs`)
+	// when the caller explicitly scoped `path` or a literal prefix, retry unfiltered within the same soft scan budget.
+	if len(exact) == 0 && !scanTruncated && scanCtx.Err() == nil && usedFilteredScan && (explicitSubPath || rootTouchesSkipped || !(len(exactPrefixes) == 1 && exactPrefixes[0] == "")) {
 		noIgnoreFiles, _, _, _, noIgnoreTrunc := collectForGlob(exactGlob, true)
 		exact = matchFiles(noIgnoreFiles, exactGlob)
 		if noIgnoreTrunc {
