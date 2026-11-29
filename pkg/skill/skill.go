@@ -49,7 +49,7 @@ var docTopics = []DocTopic{
 - ` + "`fs.exists(path) -> boolean`" + ` (**sync**, no ` + "`await`" + ` needed)
 - ` + "`await fs.bytes(path, { offset?, length? }) -> Buffer`" + ` (negative offset = from end; ` + "`<= 2 MB`" + `)
 - ` + "`await fs.hash(path, algoOrOpts?) -> string`" + ` (streams any size; ` + "`sha256`" + ` default, also ` + "`sha512`/`sha1`/`md5`" + `; encoding ` + "`hex`/`base64`/`base64url`" + `)
-- ` + "`await fs.stat(path)`" + ` · ` + "`await fs.list(path, { detail?, limit? })`" + ` (dirs end with ` + "`/`" + `) · ` + "`await fs.tree(path, depth?)`" + `
+- ` + "`await fs.stat(path)`" + ` · ` + "`await fs.list(path, { detail?, limit? }) -> string[]`" + ` (dirs end with ` + "`/`" + `) · ` + "`await fs.tree(path, depth?) -> string[]`" + `
 - ` + "`await fs.mkdir(path)`" + ` (` + "`-p`" + `) · ` + "`await fs.rm(path, { force? })`" + ` (file/empty dir) · ` + "`await fs.rename(from, to)`" + ` · ` + "`await fs.cp(from, to, { recursive? })`" + ` (immediate, not transactional)
 
 Example:

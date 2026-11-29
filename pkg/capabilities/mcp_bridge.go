@@ -1138,7 +1138,7 @@ func startStdioClient(cfg externalServerCfg) (*stdioClient, error) {
 	})
 	if err != nil {
 		c.close()
-		if detail := strings.TrimSpace(stderrBuf.String()); detail != "" {
+		if detail := strings.TrimSpace(stderrBuf.String()); detail != "" && !strings.Contains(err.Error(), "(stderr:") {
 			return nil, fmt.Errorf("%w (stderr: %s)", err, output.TruncateWithByteNotice(detail, 500))
 		}
 		return nil, err
@@ -1499,7 +1499,7 @@ func builtinDescriptors() []ToolDescriptor {
 		{Ref: "fs.read", Provider: "fs", Name: "read", Description: "Read UTF-8 text file or exact [startLine, endLine] range into sandbox memory"},
 		{Ref: "fs.write", Provider: "fs", Name: "write", Description: "Create or overwrite a workspace file preserving file permissions"},
 		{Ref: "fs.list", Provider: "fs", Name: "list", Description: "List directory entries with name, isDir, and byte size"},
-		{Ref: "fs.tree", Provider: "fs", Name: "tree", Description: "Build a compact workspace directory tree up to depth 5"},
+		{Ref: "fs.tree", Provider: "fs", Name: "tree", Description: "Build a compact workspace directory tree up to depth 5 (returns string[])"},
 		{Ref: "fs.hash", Provider: "fs", Name: "hash", Description: "Stream a file of any size through sha256/sha512/sha1/md5 without loading it into JS memory"},
 		{Ref: "search.rg", Provider: "search", Name: "rg", Description: "Fast ripgrep regex/literal search returning structured { file, line, column, text } hits"},
 		{Ref: "search.glob", Provider: "search", Name: "glob", Description: "Glob file finder with brace expansion and automatic fallback hints"},

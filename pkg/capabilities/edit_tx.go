@@ -1744,12 +1744,16 @@ func isTopLevelSymbolBoundarySpan(syms []SymbolInfo, startLine, startEndLine, en
 	return startsAtSym && endsAtSym
 }
 
-// isHighEntropyTopLevelSpan returns true when `target..endTarget` begins at column 0, ends at a column-0
-// top-level boundary with >= 2 non-empty lines and >= 12 identifier runes (or >= 24 non-space runes) in `endTarget`,
+// isHighEntropyTopLevelSpan returns true when `target..endTarget` begins at column 0, ends at a verified
+// top-level block boundary with high-entropy `endTarget` (>= 12 identifier runes or >= 24 non-space runes),
 // and does not leak out of or into the middle of any AST symbol in `syms`.
-// This safely handles C/C++/Rust macro-annotated functions (e.g. `JNIEXPORT JNICALL`) up to 600 lines
-// while still rejecting mid-function `endTarget` leaks at the 120-line cap.
-func isHighEntropyTopLevelSpan(syms []SymbolInfo, normStart, normEnd string, startLine, startEndLine, endStartLine, endEndLine int) bool {
+// For brace languages, `endTarget` must span >= 2 non-empty lines and end at column 0.
+// For indentation-sensitive languages (Python), `endTarget` may be the final indented statement of a top-level
+// block provided the next non-blank/non-comment line in the file is EOF or a non-continuation column-0 line.
+func isHighEntropyTopLevelSpan(
+	syms []SymbolInfo, normText string, lineStarts []int, relPath, normStart, normEnd string,
+	startLine, startEndLine, endStartLine, endEndLine int,
+) bool {
 	for _, s := range syms {
 		if s.unclosed {
 			continue
@@ -1789,10 +1793,47 @@ func isHighEntropyTopLevelSpan(syms []SymbolInfo, normStart, normEnd string, sta
 			}
 		}
 	}
-	if nonEmpty < 2 || lastEndLine == "" || lastEndLine[0] == ' ' || lastEndLine[0] == '\t' {
+	if lastEndLine == "" || (countIdentRunes(normEnd) < 12 && nonSpace < 24) {
 		return false
 	}
-	return countIdentRunes(normEnd) >= 12 || nonSpace >= 24
+
+	if isIndentSensitivePath(relPath) {
+		return isEndOfTopLevelIndentBlock(normText, lineStarts, endEndLine)
+	}
+	if nonEmpty < 2 || lastEndLine[0] == ' ' || lastEndLine[0] == '\t' {
+		return false
+	}
+	return true
+}
+
+func isEndOfTopLevelIndentBlock(normText string, lineStarts []int, endEndLine int) bool {
+	// Scan lines strictly after 1-based `endEndLine` (`lineStarts[endEndLine]` is 1-based line `endEndLine+1`).
+	for lineIdx := endEndLine; lineIdx < len(lineStarts); lineIdx++ {
+		st := lineStarts[lineIdx]
+		en := len(normText)
+		if lineIdx+1 < len(lineStarts) {
+			en = lineStarts[lineIdx+1] - 1
+		}
+		if en < st {
+			en = st
+		}
+		line := normText[st:en]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			return false
+		}
+		// Reject if the next column-0 line is a continuation clause of an enclosing top-level `if`/`try`!
+		for _, kw := range []string{"elif ", "elif(", "else:", "except:", "except ", "except(", "finally:"} {
+			if strings.HasPrefix(trimmed, kw) {
+				return false
+			}
+		}
+		return true
+	}
+	return true // EOF reached after endEndLine
 }
 
 func resolveEndTargetHunk(
@@ -1938,7 +1979,7 @@ func resolveEndTargetHunk(
 			if len(farSpans) == 1 {
 				farEndLine := offsetToLineNumber(lineStarts, winStart+afterOff+maxInt(farSpans[0][0], farSpans[0][1]-1))
 				isTopSym := countIdentRunes(endBody) >= 8 && isTopLevelSymbolBoundarySpan(outline(), sLine, sEndLine, farLines[0], farEndLine)
-				isUniqueMultiLine := isHighEntropyTopLevelSpan(outline(), normStart, normEnd, sLine, sEndLine, farLines[0], farEndLine)
+				isUniqueMultiLine := isHighEntropyTopLevelSpan(outline(), normText, lineStarts, relPath, normStart, normEnd, sLine, sEndLine, farLines[0], farEndLine)
 				if (isTopSym || isUniqueMultiLine) && farEndLine-sLine <= topLevelSymMaxEndTargetLines {
 					endSpans = farSpans
 					endLines = farLines
@@ -2026,7 +2067,17 @@ func resolveEndTargetHunk(
 	if isBraceConservationExt(relPath) {
 		oldDelta, oldOK := netBraceDeltaLexed(windowText[totalRelStart:totalRelEnd], relPath)
 		newDelta, newOK := netBraceDeltaLexed(finalRepl, relPath)
-		if !oldOK || !newOK || oldDelta != newDelta {
+		if !newOK {
+			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
+				"%s hunk %d: replacement contains an unclosed string literal or block comment (if using a JS template literal, escape \"\\\\n\" / \"\\\\\\\"\" or pass code via payloads P.x)",
+				relPath, hIdx+1)
+		}
+		if !oldOK {
+			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
+				"%s hunk %d: target..endTarget span L%d-%d cuts through an unclosed string literal or block comment; verify endTarget",
+				relPath, hIdx+1, sLine, eLine)
+		}
+		if oldDelta != newDelta {
 			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
 				"%s hunk %d: target..endTarget span L%d-%d has net brace delta %+d vs replacement %+d; verify endTarget or use a standard target hunk",
 				relPath, hIdx+1, sLine, eLine, oldDelta, newDelta)
@@ -2039,16 +2090,32 @@ func resolveEndTargetHunk(
 func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	jsLike := isJSLikeExt(ext)
+	tripleQuoteLang := ext == ".java" || ext == ".kt" || ext == ".kts" || ext == ".cs" || ext == ".scala" || ext == ".groovy"
 	inBlock := false
 	inBacktick := false
+	inTripleQuote := false
 
 	lines := strings.Split(src, "\n")
-	for _, line := range lines {
+	for li := 0; li < len(lines); li++ {
+		line := lines[li]
 		for j := 0; j < len(line); {
 			if inBlock {
 				if j+1 < len(line) && line[j] == '*' && line[j+1] == '/' {
 					inBlock = false
 					j += 2
+					continue
+				}
+				j++
+				continue
+			}
+			if inTripleQuote {
+				if line[j] == '\\' && j+1 < len(line) {
+					j += 2
+					continue
+				}
+				if j+2 < len(line) && line[j] == '"' && line[j+1] == '"' && line[j+2] == '"' {
+					inTripleQuote = false
+					j += 3
 					continue
 				}
 				j++
@@ -2073,22 +2140,45 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 				j += 2
 				continue
 			}
+			if tripleQuoteLang && j+2 < len(line) && line[j] == '"' && line[j+1] == '"' && line[j+2] == '"' {
+				inTripleQuote = true
+				j += 3
+				continue
+			}
 			if line[j] == '"' {
 				j++
 				closed := false
-				for j < len(line) {
-					if line[j] == '\\' && j+1 < len(line) {
-						j += 2
-						continue
-					}
-					if line[j] == '"' {
-						closed = true
+				for {
+					for j < len(line) {
+						if line[j] == '\\' {
+							if j+1 < len(line) {
+								j += 2
+								continue
+							}
+							// C/C++/JS trailing `\` line continuation inside `"..."` string literal
+							if li+1 < len(lines) {
+								li++
+								line = lines[li]
+								j = 0
+								continue
+							}
+						}
+						if line[j] == '"' {
+							closed = true
+							j++
+							break
+						}
 						j++
+					}
+					if closed {
 						break
 					}
-					j++
-				}
-				if !closed {
+					if ext == ".rs" && li+1 < len(lines) {
+						li++
+						line = lines[li]
+						j = 0
+						continue
+					}
 					return 0, false
 				}
 				continue
@@ -2133,7 +2223,7 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 			j++
 		}
 	}
-	if inBlock || inBacktick {
+	if inBlock || inBacktick || inTripleQuote {
 		return 0, false
 	}
 	return delta, true

@@ -15,6 +15,7 @@ import (
 	"github.com/aliothmoon/mcplex/internal/shellcmd"
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
+	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 )
 
@@ -85,9 +86,42 @@ func resolveExecutable(cwd, file string) (string, error) {
 	return resolveExecutableWithEnv(cwd, file, nil)
 }
 
+// normalizeExecutablePath collapses accidental doubled Windows drive prefixes
+// (e.g. `path.join("F:/Android/SDK", "F:/Android/SDK/ndk/.../llvm-objdump.exe")`)
+// and doubled workspace-relative prefixes (e.g. `tools/tools/bin/foo`) when the raw
+// path does not resolve on disk.
+func normalizeExecutablePath(cwd, file string) (string, error) {
+	if !strings.ContainsAny(file, `/\`) {
+		return file, nil
+	}
+	dedup, err := policy.DedupEmbeddedDrivePrefix(file)
+	if err != nil {
+		return "", err
+	}
+	if dedup != file {
+		return filepath.FromSlash(dedup), nil
+	}
+	if !filepath.IsAbs(file) {
+		if dedupRel, ok := policy.DedupRepeatedRelativePrefix(file, 1); ok {
+			rawPath := filepath.Join(cwd, file)
+			if _, rawErr := exec.LookPath(rawPath); rawErr != nil {
+				candPath := filepath.Join(cwd, filepath.FromSlash(dedupRel))
+				if _, candErr := exec.LookPath(candPath); candErr == nil {
+					return filepath.FromSlash(dedupRel), nil
+				}
+			}
+		}
+	}
+	return file, nil
+}
+
 func resolveExecutableWithEnv(cwd, file string, extraEnv map[string]any) (string, error) {
 	if strings.ContainsAny(file, `/\`) {
-		p := file
+		normFile, err := normalizeExecutablePath(cwd, file)
+		if err != nil {
+			return "", err
+		}
+		p := normFile
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(cwd, p)
 		}
@@ -153,6 +187,20 @@ const cmdMetaChars = "&|<>^%!\"\r\n"
 
 // RunArgv executes file+argv directly (no shell): no quoting/dialect issues, stdout and stderr kept separate.
 func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.ExecutionEnv, cwd, file string, argv []string, opts map[string]any) (map[string]any, error) {
+	if strings.IndexByte(file, 0) >= 0 {
+		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "executable path contains a NUL byte (\\x00)")
+	}
+	for idx, a := range argv {
+		if strings.IndexByte(a, 0) >= 0 {
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil,
+				"argument #%d contains a NUL byte (\\x00) — if passing inline code in a JS template literal, escape \"\\\\0\" or pass the script via payloads (P.script)", idx+1)
+		}
+	}
+	if normFile, nErr := normalizeExecutablePath(cwd, file); nErr != nil {
+		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", nErr.Error())
+	} else {
+		file = normFile
+	}
 	line := displayArgv(file, argv)
 	if err := b.Policy.CheckCommand(line); err != nil {
 		return nil, err

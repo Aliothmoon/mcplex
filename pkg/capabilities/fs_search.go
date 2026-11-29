@@ -660,6 +660,9 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if total > len(files) {
 				env.AddWarning(fmt.Sprintf("search.glob: capped at %d of %d files; narrow path or pass { maxResults }", len(files), total))
 			}
+			if strings.HasPrefix(note, "scan stopped") {
+				env.AddWarning("search.glob: " + note)
+			}
 			if b.Events.Active() {
 				emitSearchFiles(b.Events, b.SessionID, b.RunID, "search.glob", searchRoot, pat, files, total)
 			}
@@ -1277,6 +1280,72 @@ func runGoFallbackSearch(ctx context.Context, pol *policy.Engine, workspaceCwd, 
 // runGlobSearch returns up to maxResults files plus the total number of matches.
 // Combines literal directory prefix pushdown, ripgrep (`rg --files`) `.gitignore`-aware fast path,
 // and a bounded parallel zero-syscall Go walker so even 200k-file C++/Android/AOSP trees resolve in milliseconds.
+const (
+	defaultGlobScanTimeout = 8 * time.Second
+	maxGlobScanTimeout     = 15 * time.Second
+	maxGlobWalkEntries     = 250000
+)
+
+// globScanBudget bounds a single search.glob call well below the parent VM timeout
+// so a broad glob on a massive tree (e.g. D:/Program or huge build intermediates)
+// returns partial matches + warning instead of aborting the entire Promise.all turn.
+func globScanBudget(parent context.Context) time.Duration {
+	deadline, ok := parent.Deadline()
+	if !ok {
+		return defaultGlobScanTimeout
+	}
+	rem := time.Until(deadline)
+	if rem <= 500*time.Millisecond {
+		return rem
+	}
+	capDur := defaultGlobScanTimeout
+	if rem > 25*time.Second {
+		capDur = maxGlobScanTimeout
+	}
+	budget := rem * 60 / 100
+	if budget > capDur {
+		budget = capDur
+	}
+	if rem > 3*time.Second && budget > rem-1500*time.Millisecond {
+		budget = rem - 1500*time.Millisecond
+	}
+	if budget < 500*time.Millisecond {
+		budget = 500 * time.Millisecond
+	}
+	return budget
+}
+
+// extractRgBasenameGlobs returns a sound superset of filename-only `--glob=` patterns for `rg --files`
+// when every expanded branch constrains the basename (e.g. `**/*.so` -> `["*.so"]`,
+// `**/llvm-objdump.exe` -> `["llvm-objdump.exe"]`, `**/*.{go,md}` -> `["*.go", "*.md"]`).
+// Returns nil when any branch can match arbitrary filenames (e.g. `**/*`, `foo/**`, `[...]`).
+func extractRgBasenameGlobs(parts []compiledGlobPart) []string {
+	if len(parts) == 0 || len(parts) > 16 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(parts))
+	globs := make([]string, 0, len(parts))
+	for _, part := range parts {
+		raw := strings.TrimRight(strings.TrimPrefix(part.raw, "./"), "/")
+		if raw == "" || strings.HasSuffix(raw, "**") {
+			return nil
+		}
+		base := path.Base(raw)
+		if base == "" || base == "." || base == "*" ||
+			strings.Contains(base, "**") ||
+			strings.HasPrefix(base, "!") ||
+			strings.ContainsAny(base, "[]{}") {
+			return nil
+		}
+		if _, ok := seen[base]; ok {
+			continue
+		}
+		seen[base] = struct{}{}
+		globs = append(globs, base)
+	}
+	return globs
+}
+
 func (b *FSSearchBinder) runGlobSearch(ctx context.Context, workspaceCwd, searchRoot, pattern string, maxResults int) ([]string, int, string, error) {
 	if maxResults <= 0 {
 		maxResults = 200
@@ -1307,7 +1376,7 @@ func (b *FSSearchBinder) runGlobSearch(ctx context.Context, workspaceCwd, search
 	checker := newFastPathChecker(b.Policy, workspaceCwd)
 	total := 0
 	matchFiles := func(cs candidateSet, cg *compiledGlob) []string {
-		var matched []string
+		matched := []string{}
 		total = 0
 		for _, abs := range cs.files {
 			relToSearch, relErr := filepath.Rel(searchRoot, abs)
@@ -1329,75 +1398,88 @@ func (b *FSSearchBinder) runGlobSearch(ctx context.Context, workspaceCwd, search
 		return matched
 	}
 
+	budget := globScanBudget(ctx)
+	scanCtx, scanCancel := context.WithTimeout(ctx, budget)
+	defer scanCancel()
+
 	explicitSubPath := filepath.Clean(searchRoot) != filepath.Clean(workspaceCwd)
 	rootTouchesSkipped := pathTouchesSkippedDir(workspaceCwd, searchRoot)
 	rgBin := b.resolveRg()
 
-	collectForGlob := func(cg *compiledGlob, forceNoIgnore bool) (candidateSet, bool, []string) {
+	collectForGlob := func(cg *compiledGlob, forceNoIgnore bool) (candidateSet, bool, []string, bool, bool) {
 		prefixes, patTouchesSkipped := extractGlobDirPrefixes(cg.parts)
+		baseGlobs := extractRgBasenameGlobs(cg.parts)
 		touchesSkipped := rootTouchesSkipped || patTouchesSkipped
 		targetDirs, directFiles := resolveGlobTargets(b.Policy, workspaceCwd, searchRoot, prefixes)
 		if len(targetDirs) == 0 {
-			return candidateSet{files: directFiles}, false, prefixes
+			return candidateSet{files: directFiles}, false, prefixes, len(baseGlobs) > 0, false
 		}
 		if rgBin != "" {
 			noIgnore := forceNoIgnore || touchesSkipped
-			if rgFiles, ok := runRgFiles(ctx, rgBin, workspaceCwd, targetDirs, noIgnore); ok {
+			if rgFiles, ok, truncated := runRgFiles(scanCtx, rgBin, workspaceCwd, targetDirs, baseGlobs, noIgnore); ok {
 				if len(directFiles) > 0 {
 					rgFiles = append(rgFiles, directFiles...)
 				}
-				return candidateSet{files: rgFiles, unchecked: true}, !noIgnore, prefixes
+				return candidateSet{files: rgFiles, unchecked: true}, !noIgnore, prefixes, len(baseGlobs) > 0, truncated
 			}
 		}
-		walked := walkFilesParallel(ctx, b.Policy, workspaceCwd, targetDirs, !touchesSkipped && !forceNoIgnore)
+		walked, truncated := walkFilesParallelBounded(scanCtx, b.Policy, workspaceCwd, targetDirs, !touchesSkipped && !forceNoIgnore, maxGlobWalkEntries)
 		if len(directFiles) > 0 {
 			walked = append(walked, directFiles...)
 		}
-		return candidateSet{files: walked, unchecked: false}, false, prefixes
+		return candidateSet{files: walked, unchecked: false}, false, prefixes, false, truncated
 	}
 
-	allFiles, usedRgWithIgnore, exactPrefixes := collectForGlob(exactGlob, false)
+	allFiles, usedRgWithIgnore, exactPrefixes, usedBaseGlobs, scanTruncated := collectForGlob(exactGlob, false)
 	exact := matchFiles(allFiles, exactGlob)
 	// If `rg --files` skipped a directory with inner `.ignore`/`*` rules (e.g. `build/.ignore` or `out/staging/**/*`)
-	// when the caller explicitly scoped `path` or a literal prefix, retry with unskipped parallel walk!
-	if len(exact) == 0 && usedRgWithIgnore && (explicitSubPath || rootTouchesSkipped || !(len(exactPrefixes) == 1 && exactPrefixes[0] == "")) {
-		targetDirs, directFiles := resolveGlobTargets(b.Policy, workspaceCwd, searchRoot, exactPrefixes)
-		walked := walkFilesParallel(ctx, b.Policy, workspaceCwd, targetDirs, false)
-		walked = append(walked, directFiles...)
-		exact = matchFiles(candidateSet{files: walked}, exactGlob)
+	// when the caller explicitly scoped `path` or a literal prefix, retry with `--no-ignore` (still using fast `rg`
+	// + basename pushdown and sharing the same soft scan budget!).
+	if len(exact) == 0 && !scanTruncated && scanCtx.Err() == nil && usedRgWithIgnore && (explicitSubPath || rootTouchesSkipped || !(len(exactPrefixes) == 1 && exactPrefixes[0] == "")) {
+		noIgnoreFiles, _, _, _, noIgnoreTrunc := collectForGlob(exactGlob, true)
+		exact = matchFiles(noIgnoreFiles, exactGlob)
+		if noIgnoreTrunc {
+			scanTruncated = true
+		}
+	}
+	if scanTruncated && ctx.Err() == nil {
+		return exact, total, fmt.Sprintf("scan stopped after %s on large directory (partial results); narrow path or pattern for complete results", budget.Round(100*time.Millisecond)), nil
 	}
 	if len(exact) > 0 || ctx.Err() != nil {
 		return exact, total, "", nil
 	}
 
-	ensureFullRootFiles := func() candidateSet {
-		if len(exactPrefixes) == 1 && exactPrefixes[0] == "" {
-			return allFiles
+	ensureFullRootFiles := func() (candidateSet, bool) {
+		if len(exactPrefixes) == 1 && exactPrefixes[0] == "" && !usedBaseGlobs {
+			return allFiles, scanTruncated
 		}
 		fullGlob := &compiledGlob{parts: []compiledGlobPart{{raw: "**/*"}}}
-		cs, _, _ := collectForGlob(fullGlob, false)
-		return cs
+		cs, _, _, _, trunc := collectForGlob(fullGlob, false)
+		return cs, trunc
 	}
 
 	// Smart fallback 1 (inspired by agy-fast v0.2.2): expand regex alternation `a|b` mistakenly passed to glob
-	if strings.Contains(pattern, "|") && !strings.Contains(pattern, "{") {
+	if strings.Contains(pattern, "|") && !strings.Contains(pattern, "{") && scanCtx.Err() == nil {
 		expanded := "*{" + strings.ReplaceAll(pattern, "|", ",") + "}*"
 		altGlob, altErr := compileGlob(expanded)
 		if altErr != nil {
 			return nil, 0, "", altErr
 		}
-		altFiles, _, _ := collectForGlob(altGlob, false)
+		altFiles, _, _, _, altTrunc := collectForGlob(altGlob, false)
 		recovered := matchFiles(altFiles, altGlob)
 		if len(recovered) > 0 {
 			return recovered, total, fmt.Sprintf("auto-expanded regex '|' to glob '%s'", expanded), nil
 		}
+		if altTrunc && ctx.Err() == nil {
+			return []string{}, 0, fmt.Sprintf("scan stopped after %s on large directory (partial results); narrow path or pattern for complete results", budget.Round(100*time.Millisecond)), nil
+		}
 	}
 
 	// Smart fallback 2: bare keyword without wildcards, slashes, or extension dots -> substring match
-	if !strings.ContainsAny(pattern, "*?[]{}/\\.") {
+	if !strings.ContainsAny(pattern, "*?[]{}/\\.") && scanCtx.Err() == nil {
 		sub := strings.ToLower(pattern)
-		fullCS := ensureFullRootFiles()
-		var recovered []string
+		fullCS, fullTrunc := ensureFullRootFiles()
+		recovered := []string{}
 		total = 0
 		for _, abs := range fullCS.files {
 			rel := relDisplayPath(workspaceCwd, abs)
@@ -1414,6 +1496,9 @@ func (b *FSSearchBinder) runGlobSearch(ctx context.Context, workspaceCwd, search
 		sort.Strings(recovered)
 		if len(recovered) > 0 {
 			return recovered, total, fmt.Sprintf("bare keyword matched as '*%s*'", pattern), nil
+		}
+		if fullTrunc && ctx.Err() == nil {
+			return []string{}, 0, fmt.Sprintf("scan stopped after %s on large directory (partial results); narrow path or pattern for complete results", budget.Round(100*time.Millisecond)), nil
 		}
 	}
 
@@ -1531,43 +1616,54 @@ func resolveGlobTargets(pol *policy.Engine, workspaceCwd, searchRoot string, pre
 
 // runRgFiles uses `rg --files --hidden -g !.git` to enumerate files in parallel Rust threads.
 // Policy checks are deferred lazily to matching candidates so non-matching files incur zero `Lstat` syscalls.
-func runRgFiles(ctx context.Context, rgBin, workspaceCwd string, targetDirs []string, noIgnore bool) ([]string, bool) {
+func runRgFiles(ctx context.Context, rgBin, workspaceCwd string, targetDirs []string, baseGlobs []string, noIgnore bool) ([]string, bool, bool) {
 	if len(targetDirs) == 0 {
-		return []string{}, true
+		return []string{}, true, false
 	}
-	args := make([]string, 0, 8+len(targetDirs))
-	args = append(args, "--files", "--hidden", "-g", "!.git", "--color=never")
+	args := make([]string, 0, 8+len(baseGlobs)+len(targetDirs))
+	args = append(args, "--files", "--hidden")
+	for _, g := range baseGlobs {
+		args = append(args, "--glob="+g)
+	}
+	args = append(args, "--glob=!.git", "--color=never")
 	if noIgnore {
 		args = append(args, "--no-ignore")
 	}
 	args = append(args, "--")
 	args = append(args, targetDirs...)
 
-	rgCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(rgCtx, rgBin, args...)
+	cmd := exec.CommandContext(ctx, rgBin, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
 	setSysProcAttrHide(cmd)
 	stdout := newLimitedSyncBuffer(16 * 1024 * 1024)
 	cmd.Stdout = stdout
 	err := cmd.Run()
+	truncated := stdout.droppedBytes() > 0
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && rgCtx.Err() == nil && exitErr.ExitCode() == 1 {
-			return []string{}, true
+		if errors.As(err, &exitErr) && ctx.Err() == nil && exitErr.ExitCode() == 1 {
+			return []string{}, true, false
 		}
-		return nil, false
+		if ctx.Err() != nil {
+			// Soft scan deadline (or parent ctx) expired: keep partial matches already emitted
+			// instead of falling back to an even slower full Go directory walk.
+			truncated = true
+		} else {
+			return nil, false, false
+		}
 	}
-	if stdout.droppedBytes() > 0 {
-		return nil, false
+	rawOut := stdout.String()
+	if truncated && len(rawOut) > 0 && rawOut[len(rawOut)-1] != '\n' {
+		if idx := strings.LastIndexByte(rawOut, '\n'); idx >= 0 {
+			rawOut = rawOut[:idx+1]
+		} else {
+			rawOut = ""
+		}
 	}
-	var out []string
-	sc := bufio.NewScanner(strings.NewReader(stdout.String()))
+	out := make([]string, 0, 64)
+	sc := bufio.NewScanner(strings.NewReader(rawOut))
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		if ctx.Err() != nil {
-			break
-		}
 		fp := strings.TrimRight(sc.Text(), "\r")
 		if fp == "" {
 			continue
@@ -1577,10 +1673,10 @@ func runRgFiles(ctx context.Context, rgBin, workspaceCwd string, targetDirs []st
 		}
 		out = append(out, fp)
 	}
-	if sc.Err() != nil {
-		return nil, false
+	if sc.Err() != nil && !truncated {
+		return nil, false, false
 	}
-	return out, true
+	return out, true, truncated
 }
 
 func collectWorkspaceFiles(ctx context.Context, pol *policy.Engine, workspaceCwd, root string) []string {
@@ -1597,8 +1693,13 @@ type walkDirWork struct {
 // Symlinks and Windows reparse points still go through full `ResolveAndCheckRead`, and symlinked
 // directories are never recursed into so symlink cycles cannot loop.
 func walkFilesParallel(ctx context.Context, pol *policy.Engine, workspaceCwd string, targetDirs []string, skipStandardDirs bool) []string {
+	files, _ := walkFilesParallelBounded(ctx, pol, workspaceCwd, targetDirs, skipStandardDirs, 0)
+	return files
+}
+
+func walkFilesParallelBounded(ctx context.Context, pol *policy.Engine, workspaceCwd string, targetDirs []string, skipStandardDirs bool, maxEntries int) ([]string, bool) {
 	if len(targetDirs) == 0 || ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err() != nil
 	}
 	queue := make([]walkDirWork, 0, len(targetDirs)*4)
 	for _, td := range targetDirs {
@@ -1616,13 +1717,15 @@ func walkFilesParallel(ctx context.Context, pol *policy.Engine, workspaceCwd str
 		queue = append(queue, walkDirWork{absDir: absRoot, realDir: realRoot})
 	}
 	if len(queue) == 0 {
-		return nil
+		return nil, false
 	}
 
 	var mu sync.Mutex
 	cond := sync.NewCond(&mu)
 	active := 0
 	stopped := false
+	truncated := false
+	visitedEntries := 0
 	var allFiles []string
 
 	stopCh := make(chan struct{})
@@ -1632,6 +1735,7 @@ func walkFilesParallel(ctx context.Context, pol *policy.Engine, workspaceCwd str
 		case <-ctx.Done():
 			mu.Lock()
 			stopped = true
+			truncated = true
 			cond.Broadcast()
 			mu.Unlock()
 		case <-stopCh:
@@ -1711,11 +1815,16 @@ func walkFilesParallel(ctx context.Context, pol *policy.Engine, workspaceCwd str
 				if len(localFiles) > 0 {
 					allFiles = append(allFiles, localFiles...)
 				}
+				visitedEntries += len(entries)
+				if maxEntries > 0 && visitedEntries >= maxEntries {
+					stopped = true
+					truncated = true
+				}
 				if !stopped && len(childDirs) > 0 {
 					queue = append(queue, childDirs...)
 				}
 				active--
-				if len(childDirs) > 0 || (len(queue) == 0 && active == 0) {
+				if stopped || len(childDirs) > 0 || (len(queue) == 0 && active == 0) {
 					cond.Broadcast()
 				}
 				mu.Unlock()
@@ -1723,7 +1832,7 @@ func walkFilesParallel(ctx context.Context, pol *policy.Engine, workspaceCwd str
 		}()
 	}
 	wg.Wait()
-	return allFiles
+	return allFiles, truncated
 }
 
 const maxGlobBraceExpansions = 64

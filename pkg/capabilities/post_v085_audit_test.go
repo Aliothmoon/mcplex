@@ -562,3 +562,278 @@ func TestOpBudgetExistsListHint(t *testing.T) {
 		t.Fatalf("expected fs.exists op budget error to suggest fs.tree, got: %v", err)
 	}
 }
+
+func TestUnclosedStringInReplacementReportsTemplateLiteralHint(t *testing.T) {
+	dir := t.TempDir()
+	cSrc := "static int demo(void) {\n  int x = 1;\n  return x;\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "coresident.c"), []byte(cSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binder := newTestAllBinder(t, dir, nil)
+
+	// Simulate unescaped `\n` inside a JS template literal breaking a C string across two lines!
+	_, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  dir,
+		Code: "await edit.apply({ edits: [{ path: 'coresident.c', hunks: [{ target: 'static int demo(void) {', endTarget: '  return x;\\n}', replacement: `static int demo(void) {\n  printf(\"broken\nstring\");\n  return 0;\n}` }] }] });",
+	}, binder)
+	if err == nil {
+		t.Fatal("expected broken multiline C string in replacement to be rejected")
+	}
+	if strings.Contains(err.Error(), "has net brace delta +0 vs replacement +0") || !strings.Contains(err.Error(), "unclosed string literal") {
+		t.Fatalf("expected clear unclosed string literal hint instead of '+0 vs +0', got: %v", err)
+	}
+}
+
+func TestShRunRejectsNulByteInArgvWithActionableHint(t *testing.T) {
+	dir := t.TempDir()
+	binder := newTestAllBinder(t, dir, nil)
+
+	_, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  dir,
+		Code: "await sh.run('node', ['-e', `const s = \"a\x00b\";`]);",
+	}, binder)
+	if err == nil || !strings.Contains(err.Error(), "NUL byte") || !strings.Contains(err.Error(), "payloads") {
+		t.Fatalf("expected NUL byte BadArgs hint, got: %v", err)
+	}
+}
+
+func TestPythonTopLevelEndTargetSpanPast120Lines(t *testing.T) {
+	dir := t.TempDir()
+	var lines []string
+	lines = append(lines, "import os", "")
+	lines = append(lines, "def load_vimg_intervals(flavor: str) -> list:")
+	for i := 0; i < 135; i++ {
+		lines = append(lines, fmt.Sprintf("    step_%d = %d", i, i))
+	}
+	lines = append(lines, "    thread_ns[(p_label, sample.thread_comm, sample.pid, sample.tid)] += weight")
+	lines = append(lines, "", "def next_top_level_fn():", "    return True", "")
+	pyPath := filepath.Join(dir, "run_bili_profile.py")
+	if err := os.WriteFile(pyPath, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binder := newTestAllBinder(t, dir, nil)
+
+	// 1. Mid-function Python endTarget >120 lines away (followed by more indented lines) MUST still be rejected!
+	_, midErr := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd: dir,
+		Code: `
+await edit.apply({
+  edits: [{
+    path: "run_bili_profile.py",
+    hunks: [{
+      target: "import os",
+      endTarget: "    step_130 = 130",
+      replacement: "import os\n",
+    }],
+  }],
+});
+`,
+	}, binder)
+	if midErr == nil || !strings.Contains(midErr.Error(), "120-line span limit") {
+		t.Fatalf("expected mid-function Python endTarget >120 lines away to be rejected, got: %v", midErr)
+	}
+
+	// 2. Complete top-level Python block ending right before next column-0 `def` (~138 lines away) MUST succeed!
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd: dir,
+		Code: `
+const r = await edit.apply({
+  edits: [{
+    path: "run_bili_profile.py",
+    hunks: [{
+      target: "import os\n\ndef load_vimg_intervals(flavor: str) -> list:",
+      endTarget: "    thread_ns[(p_label, sample.thread_comm, sample.pid, sample.tid)] += weight",
+      replacement: "import os\n\ndef load_vimg_intervals(flavor: str) -> list:\n    return []",
+    }],
+  }],
+});
+return r.ok;
+`,
+	}, binder)
+	if err != nil {
+		t.Fatalf("expected top-level Python block >120 lines to succeed, got: %v", err)
+	}
+	if res.Value != true {
+		t.Fatalf("expected r.ok == true, got %#v", res.Value)
+	}
+	updated, _ := os.ReadFile(pyPath)
+	if !strings.Contains(string(updated), "def next_top_level_fn():") {
+		t.Fatalf("expected next_top_level_fn to remain intact, got:\n%s", string(updated))
+	}
+}
+
+func TestShRunDedupEmbeddedWindowsDriveAndMismatchedDrive(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Direct helper tests (cross-platform)
+	doubled := `F:\Android\SDK\F:\Android\SDK\ndk\29.0.14206865\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-objdump.exe`
+	got, err := normalizeExecutablePath(dir, doubled)
+	if err != nil {
+		t.Fatalf("expected doubled Windows drive prefix to deduplicate cleanly, got err=%v", err)
+	}
+	want := filepath.FromSlash(`F:/Android/SDK/ndk/29.0.14206865/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-objdump.exe`)
+	if got != want {
+		t.Fatalf("unexpected dedup executable path: got %q want %q", got, want)
+	}
+
+	if _, mismatchErr := normalizeExecutablePath(dir, `C:\Foo\D:\Bar\tool.exe`); mismatchErr == nil || !strings.Contains(mismatchErr.Error(), "embedded Windows drive prefix") {
+		t.Fatalf("expected mismatched embedded Windows drive error, got: %v", mismatchErr)
+	}
+
+	// 2. End-to-end sh.run with mismatched embedded drive returns KindBadArgs (not cryptic NotFound)
+	binder := newTestAllBinder(t, dir, nil)
+	_, badErr := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  dir,
+		Code: `return await sh.run("C:/Foo/D:/Bar/tool.exe", ["--version"]);`,
+	}, binder)
+	if badErr == nil || !strings.Contains(badErr.Error(), "BadArgs") || !strings.Contains(badErr.Error(), "embedded Windows drive prefix") {
+		t.Fatalf("expected BadArgs with embedded drive hint, got: %v", badErr)
+	}
+
+	// 3. On Windows, verify a real executable invoked with accidentally doubled drive root succeeds end-to-end!
+	if goExe, lookErr := exec.LookPath("go"); lookErr == nil && filepath.IsAbs(goExe) && len(goExe) >= 3 && goExe[1] == ':' {
+		rootPrefix := filepath.Dir(goExe)
+		doubledReal := rootPrefix + string(filepath.Separator) + goExe
+		res, runErr := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+			Cwd:      dir,
+			Payloads: map[string]string{"exe": doubledReal},
+			Code:     `const r = await sh.run(P.exe, ["version"]); return { ok: r.ok, hasGo: r.stdout.includes("go version") };`,
+		}, binder)
+		if runErr != nil {
+			t.Fatalf("expected sh.run with doubled real Windows exe path %q to succeed, got: %v", doubledReal, runErr)
+		}
+		m, _ := res.Value.(map[string]any)
+		if m["ok"] != true || m["hasGo"] != true {
+			t.Fatalf("unexpected sh.run result for doubled real Windows exe: %+v", m)
+		}
+	}
+}
+
+func TestSearchGlobBasenamePushdownSoftBudgetAndBoundedWalk(t *testing.T) {
+	// 1. Verify extractRgBasenameGlobs pushdown soundness
+	checkGlobs := func(pat string, want []string) {
+		t.Helper()
+		cg, err := compileGlob(pat)
+		if err != nil {
+			t.Fatalf("compileGlob(%q): %v", pat, err)
+		}
+		got := extractRgBasenameGlobs(cg.parts)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("extractRgBasenameGlobs(%q) = %#v, want %#v", pat, got, want)
+		}
+	}
+	checkGlobs("**/*.so", []string{"*.so"})
+	checkGlobs("**/llvm-objdump.exe", []string{"llvm-objdump.exe"})
+	checkGlobs("**/*.{go,md}", []string{"*.go", "*.md"})
+	checkGlobs("build/native/**/*vm02*", []string{"*vm02*"})
+	checkGlobs("**/*", nil)
+	checkGlobs("foo/**", nil)
+	checkGlobs("**/*.{go,*}", []string{"*.go", "*.*"})
+	checkGlobs("**/{*.go,*}", nil)
+	checkGlobs("!secret.txt", nil)
+	checkGlobs("a[0].go", nil)
+
+	// 2. Verify globScanBudget reserves headroom below parent VM deadline
+	ctx20, cancel20 := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel20()
+	if b := globScanBudget(ctx20); b > defaultGlobScanTimeout || b < 5*time.Second {
+		t.Fatalf("expected 20s parent ctx glob budget in [5s, %s], got %s", defaultGlobScanTimeout, b)
+	}
+	ctx60, cancel60 := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel60()
+	if b := globScanBudget(ctx60); b > maxGlobScanTimeout || b < defaultGlobScanTimeout {
+		t.Fatalf("expected 60s parent ctx glob budget in [%s, %s], got %s", defaultGlobScanTimeout, maxGlobScanTimeout, b)
+	}
+
+	// 3. Verify walkFilesParallelBounded enforces maxEntries cap and marks truncated
+	ws := t.TempDir()
+	for i := 0; i < 40; i++ {
+		sub := filepath.Join(ws, fmt.Sprintf("d%02d", i%4))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f%02d.txt", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pol := policy.NewEngineWithOptions(ws, policy.Options{StrictWorkspace: true})
+	partial, truncated := walkFilesParallelBounded(context.Background(), pol, ws, []string{ws}, false, 10)
+	if !truncated {
+		t.Fatalf("expected walkFilesParallelBounded(maxEntries=10) on 40 files to set truncated=true (got %d files)", len(partial))
+	}
+	if len(partial) == 0 {
+		t.Fatalf("expected bounded walk to keep partial matches before stopping")
+	}
+
+	// 4. Verify search.glob finds .so inside gitignored app/build when scoped to { path: "app" }
+	mustWrite := func(rel, content string) {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".ignore", "app/build/\n")
+	mustWrite("app/src/main.kt", "fun main() {}")
+	mustWrite("app/build/intermediates/jni/arm64-v8a/libdemo.so", "ELF")
+	binder := newTestAllBinder(t, ws, nil)
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  ws,
+		Code: `return await search.glob("**/*.so", { path: "app" });`,
+	}, binder)
+	if err != nil {
+		t.Fatalf("search.glob(**/*.so, { path: app }) failed: %v", err)
+	}
+	arr, ok := res.Value.([]any)
+	if !ok || len(arr) != 1 || arr[0] != "app/build/intermediates/jni/arm64-v8a/libdemo.so" {
+		t.Fatalf("unexpected search.glob result: %#v", res.Value)
+	}
+}
+
+func TestMCPBridgeStdioInitFailureDoesNotDuplicateStderr(t *testing.T) {
+	dir := t.TempDir()
+	// Build a tiny helper command that prints a unique stderr sentinel and exits immediately without speaking JSON-RPC.
+	var cmdName string
+	var cmdArgs []string
+	if filepath.Separator == '\\' {
+		cmdName = "cmd.exe"
+		cmdArgs = []string{"/c", "echo [dummy-mcp] Fatal: connect ECONNREFUSED 127.0.0.1:19999 1>&2 && exit /b 1"}
+	} else {
+		cmdName = "sh"
+		cmdArgs = []string{"-c", "echo '[dummy-mcp] Fatal: connect ECONNREFUSED 127.0.0.1:19999' >&2; exit 1"}
+	}
+	cfgPath := filepath.Join(dir, "mcp_config.json")
+	cfgBytes, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"dummy-fail": map[string]any{
+				"command": cmdName,
+				"args":    cmdArgs,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binder := newTestAllBinder(t, dir, []string{cfgPath})
+	_, execErr := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  dir,
+		Code: `return await mcp["dummy-fail"].ping({});`,
+	}, binder)
+	if execErr == nil {
+		t.Fatalf("expected failing stdio MCP server to return error")
+	}
+	msg := execErr.Error()
+	if !strings.Contains(msg, "ECONNREFUSED 127.0.0.1:19999") {
+		t.Fatalf("expected stderr detail in error, got: %s", msg)
+	}
+	if c := strings.Count(msg, "(stderr:"); c != 1 {
+		t.Fatalf("expected (stderr: ...) to appear exactly once, got count=%d in:\n%s", c, msg)
+	}
+}
