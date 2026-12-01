@@ -1111,9 +1111,9 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 			firstIdx := strings.Index(windowText, normTarget)
 			if firstIdx < 0 {
 				if h.StartLine > 0 || h.EndLine > 0 || h.Symbol != "" {
-					if actualLine := findTargetAnywhereLine(normText, normTarget, relPath, lineStarts, getPyStates); actualLine > 0 {
-						hunkErrs = append(hunkErrs, sandbox.NewHostError(sandbox.KindNoMatch, map[string]any{"lines": []int{actualLine}},
-							"%s hunk %d: target not in %s; exact match at L%d", relPath, hIdx+1, scope, actualLine))
+					if actualStart, actualEnd := findTargetAnywhereSpan(normText, normTarget, relPath, lineStarts, getPyStates); actualStart > 0 {
+						hunkErrs = append(hunkErrs, sandbox.NewHostError(sandbox.KindNoMatch, map[string]any{"lines": []int{actualStart}},
+							"%s hunk %d: target not in %s; exact match at %s", relPath, hIdx+1, scope, formatLineSpan(actualStart, actualEnd)))
 						continue
 					}
 				}
@@ -1702,15 +1702,26 @@ func findAnchorCandidates(windowText, normAnchor, relPath string, winStart int, 
 	return wsSpans, wsLines, false
 }
 
-func findTargetAnywhereLine(normText, normTarget, relPath string, lineStarts []int, getPyStates func() []pyLineState) int {
+func findTargetAnywhereSpan(normText, normTarget, relPath string, lineStarts []int, getPyStates func() []pyLineState) (int, int) {
 	if idx := strings.Index(normText, normTarget); idx >= 0 {
-		return offsetToLineNumber(lineStarts, idx)
+		sLine := offsetToLineNumber(lineStarts, idx)
+		eLine := offsetToLineNumber(lineStarts, maxInt(idx, idx+len(normTarget)-1))
+		return sLine, eLine
 	}
-	_, _, wsLines := matchWhitespaceNormalizedAll(normText, normTarget, "", relPath, 0, lineStarts, getPyStates)
-	if len(wsLines) > 0 {
-		return wsLines[0]
+	wsSpans, _, wsLines := matchWhitespaceNormalizedAll(normText, normTarget, "", relPath, 0, lineStarts, getPyStates)
+	if len(wsLines) > 0 && len(wsSpans) > 0 {
+		sLine := wsLines[0]
+		eLine := offsetToLineNumber(lineStarts, maxInt(wsSpans[0][0], wsSpans[0][1]-1))
+		return sLine, eLine
 	}
-	return 0
+	return 0, 0
+}
+
+func formatLineSpan(startLine, endLine int) string {
+	if endLine > startLine {
+		return fmt.Sprintf("L%d-%d", startLine, endLine)
+	}
+	return fmt.Sprintf("L%d", startLine)
 }
 
 const (
@@ -1853,9 +1864,9 @@ func resolveEndTargetHunk(
 				relPath, hIdx+1, endTrimmed)
 		}
 		if h.StartLine > 0 || h.EndLine > 0 || h.Symbol != "" {
-			if actualLine := findTargetAnywhereLine(normText, normStart, relPath, lineStarts, getPyStates); actualLine > 0 {
-				return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindNoMatch, map[string]any{"lines": []int{actualLine}},
-					"%s hunk %d: start target not in %s; match found at L%d", relPath, hIdx+1, scope, actualLine)
+			if actualStart, actualEnd := findTargetAnywhereSpan(normText, normStart, relPath, lineStarts, getPyStates); actualStart > 0 {
+				return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindNoMatch, map[string]any{"lines": []int{actualStart}},
+					"%s hunk %d: start target not in %s; match found at %s", relPath, hIdx+1, scope, formatLineSpan(actualStart, actualEnd))
 			}
 		}
 		hint := closestLineHint(normText, normStart)
@@ -2065,19 +2076,19 @@ func resolveEndTargetHunk(
 	}
 
 	if isBraceConservationExt(relPath) {
-		oldDelta, oldOK := netBraceDeltaLexed(windowText[totalRelStart:totalRelEnd], relPath)
-		newDelta, newOK := netBraceDeltaLexed(finalRepl, relPath)
-		if !newOK {
+		oldDelta, oldUnclosedMulti, oldBrokenSingle := lexBraceDelta(windowText[totalRelStart:totalRelEnd], relPath)
+		newDelta, newUnclosedMulti, newBrokenSingle := lexBraceDelta(finalRepl, relPath)
+		if newUnclosedMulti || newBrokenSingle {
 			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
 				"%s hunk %d: replacement contains an unclosed string literal or block comment (if using a JS template literal, escape \"\\\\n\" / \"\\\\\\\"\" or pass code via payloads P.x)",
 				relPath, hIdx+1)
 		}
-		if !oldOK {
+		if oldUnclosedMulti {
 			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
 				"%s hunk %d: target..endTarget span L%d-%d cuts through an unclosed string literal or block comment; verify endTarget",
 				relPath, hIdx+1, sLine, eLine)
 		}
-		if oldDelta != newDelta {
+		if !oldBrokenSingle && oldDelta != newDelta {
 			return 0, 0, "", 0, 0, sandbox.NewHostError(sandbox.KindBadArgs, nil,
 				"%s hunk %d: target..endTarget span L%d-%d has net brace delta %+d vs replacement %+d; verify endTarget or use a standard target hunk",
 				relPath, hIdx+1, sLine, eLine, oldDelta, newDelta)
@@ -2088,9 +2099,20 @@ func resolveEndTargetHunk(
 }
 
 func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
+	delta, unclosedMulti, brokenSingle := lexBraceDelta(src, relPath)
+	return delta, !unclosedMulti && !brokenSingle
+}
+
+// lexBraceDelta scans brace-delimited source text and reports:
+//   - delta: net `{` minus `}` count outside comments/strings
+//   - unclosedMulti: true if src ends inside an unclosed multi-line block comment (`/*`),
+//     template/raw backtick string, Rust multi-line string, or triple-quoted string (`"""`)
+//   - brokenSingle: true if any single-line string literal (`"..."` or JS `'...'`) hit EOL unclosed.
+func lexBraceDelta(src, relPath string) (delta int, unclosedMulti bool, brokenSingle bool) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	jsLike := isJSLikeExt(ext)
 	tripleQuoteLang := ext == ".java" || ext == ".kt" || ext == ".kts" || ext == ".cs" || ext == ".scala" || ext == ".groovy"
+	tripleQuoteEscapes := ext == ".java" || ext == ".groovy"
 	inBlock := false
 	inBacktick := false
 	inTripleQuote := false
@@ -2109,11 +2131,16 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 				continue
 			}
 			if inTripleQuote {
-				if line[j] == '\\' && j+1 < len(line) {
+				if tripleQuoteEscapes && line[j] == '\\' && j+1 < len(line) {
 					j += 2
 					continue
 				}
 				if j+2 < len(line) && line[j] == '"' && line[j+1] == '"' && line[j+2] == '"' {
+					// In Kotlin/Java/Scala/C# raw strings, trailing runs like `""""` treat extra
+					// leading quotes as content and the final 3 quotes as the closing delimiter.
+					for j+3 < len(line) && line[j+3] == '"' {
+						j++
+					}
 					inTripleQuote = false
 					j += 3
 					continue
@@ -2179,7 +2206,12 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 						j = 0
 						continue
 					}
-					return 0, false
+					if ext == ".rs" {
+						unclosedMulti = true
+					} else {
+						brokenSingle = true
+					}
+					break
 				}
 				continue
 			}
@@ -2204,7 +2236,7 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 					j++
 				}
 				if !closed {
-					return 0, false
+					brokenSingle = true
 				}
 				continue
 			}
@@ -2224,9 +2256,9 @@ func netBraceDeltaLexed(src, relPath string) (delta int, ok bool) {
 		}
 	}
 	if inBlock || inBacktick || inTripleQuote {
-		return 0, false
+		unclosedMulti = true
 	}
-	return delta, true
+	return delta, unclosedMulti, brokenSingle
 }
 
 func alignSymbolReplacementIndent(origStartLine, normRepl, relPath string) string {

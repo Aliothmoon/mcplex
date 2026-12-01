@@ -115,18 +115,7 @@ func normalizeExecutablePath(cwd, file string) (string, error) {
 	return file, nil
 }
 
-func resolveExecutableWithEnv(cwd, file string, extraEnv map[string]any) (string, error) {
-	if strings.ContainsAny(file, `/\`) {
-		normFile, err := normalizeExecutablePath(cwd, file)
-		if err != nil {
-			return "", err
-		}
-		p := normFile
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(cwd, p)
-		}
-		return exec.LookPath(p)
-	}
+func lookupPlainExecutable(file string, extraEnv map[string]any) (string, error) {
 	if len(extraEnv) > 0 {
 		for k, v := range extraEnv {
 			if strings.EqualFold(k, "PATH") && v != nil {
@@ -144,6 +133,40 @@ func resolveExecutableWithEnv(cwd, file string, extraEnv map[string]any) (string
 	}
 	if !filepath.IsAbs(p) {
 		return "", exec.ErrDot
+	}
+	return p, nil
+}
+
+func isWindowsAppsAlias(p string) bool {
+	return strings.Contains(strings.ToLower(filepath.ToSlash(filepath.Clean(p))), "/microsoft/windowsapps/")
+}
+
+func resolveExecutableWithEnv(cwd, file string, extraEnv map[string]any) (string, error) {
+	if strings.ContainsAny(file, `/\`) {
+		normFile, err := normalizeExecutablePath(cwd, file)
+		if err != nil {
+			return "", err
+		}
+		p := normFile
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(cwd, p)
+		}
+		return exec.LookPath(p)
+	}
+	p, err := lookupPlainExecutable(file, extraEnv)
+	if runtime.GOOS == "windows" && (strings.EqualFold(file, "python3") || strings.EqualFold(file, "python3.exe")) {
+		if err != nil {
+			if py, pyErr := lookupPlainExecutable("python", extraEnv); pyErr == nil {
+				return py, nil
+			}
+		} else if isWindowsAppsAlias(p) {
+			if py, pyErr := lookupPlainExecutable("python", extraEnv); pyErr == nil && !isWindowsAppsAlias(py) {
+				return py, nil
+			}
+		}
+	}
+	if err != nil {
+		return "", err
 	}
 	return p, nil
 }

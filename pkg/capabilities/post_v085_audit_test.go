@@ -845,3 +845,127 @@ func TestMCPBridgeStdioInitFailureDoesNotDuplicateStderr(t *testing.T) {
 		t.Fatalf("expected (stderr: ...) to appear exactly once, got count=%d in:\n%s", c, msg)
 	}
 }
+
+func TestEndTargetAllowsRepairingBrokenSingleLineStringAndKotlinRawQuotes(t *testing.T) {
+	// 1. Kotlin triple-quoted raw strings treat backslash literally and handle trailing `""""`
+	ktRaw := "fun raw() {\n    val a = \"\"\"C:\\foo\\bar\\\"\"\"\n    val b = \"\"\"hello \"world\"\"\"\"\"\n}\n"
+	if delta, ok := netBraceDeltaLexed(ktRaw, "Raw.kt"); !ok || delta != 0 {
+		t.Fatalf("expected Kotlin raw string with trailing backslash and 4 quotes to parse cleanly, got delta=%d ok=%v", delta, ok)
+	}
+
+	// 2. Repairing a broken single-line string in an existing file via target..endTarget MUST succeed when replacement is valid!
+	dir := t.TempDir()
+	ktFile := filepath.Join(dir, "IncidentReporterTest.kt")
+	brokenSrc := "class IncidentReporterTest {\n" +
+		"    @Test\n" +
+		"    fun `broken test`() {\n" +
+		"        write(\"asst.log\", \"init\n" + // accidental literal newline inside "..." from prior edit
+		"\")\n" +
+		"    }\n" +
+		"}\n"
+	if err := os.WriteFile(ktFile, []byte(brokenSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binder := newTestAllBinder(t, dir, nil)
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd: dir,
+		Payloads: map[string]string{
+			"fixed": "    @Test\n    fun `broken test`() {\n        write(\"asst.log\", \"init\\n\")\n    }\n}",
+		},
+		Code: `
+const r = await edit.apply({
+  edits: [{
+    path: "IncidentReporterTest.kt",
+    hunks: [{
+      target: "    @Test\n    fun ` + "`" + `broken test` + "`" + `() {",
+      endTarget: "    }\n}",
+      replacement: P.fixed,
+    }],
+  }],
+});
+return r.ok;
+`,
+	}, binder)
+	if err != nil || res.Value != true {
+		t.Fatalf("expected target..endTarget repair of broken single-line string to succeed, got val=%#v err=%v", res.Value, err)
+	}
+
+	// 3. Cutting through an unclosed multi-line block comment in old file MUST still be rejected!
+	commentFile := filepath.Join(dir, "BlockCut.kt")
+	commentSrc := "fun a() {\n    /* start comment\n    middle\n    end comment */\n}\n"
+	if err := os.WriteFile(commentFile, []byte(commentSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, cutErr := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd: dir,
+		Code: `
+await edit.apply({
+  edits: [{
+    path: "BlockCut.kt",
+    hunks: [{
+      target: "fun a() {",
+      endTarget: "    middle",
+      replacement: "fun a() {\n",
+    }],
+  }],
+});
+`,
+	}, binder)
+	if cutErr == nil || !strings.Contains(cutErr.Error(), "cuts through an unclosed string literal or block comment") {
+		t.Fatalf("expected cutting mid-block-comment to be rejected, got: %v", cutErr)
+	}
+}
+
+func TestMultiLineTargetOutsideRangeReportsFullLineSpan(t *testing.T) {
+	dir := t.TempDir()
+	var lines []string
+	for i := 1; i <= 25; i++ {
+		lines = append(lines, fmt.Sprintf("line_%02d()", i))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Sample.kt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binder := newTestAllBinder(t, dir, nil)
+	_, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd: dir,
+		Code: `
+await edit.apply({
+  edits: [{
+    path: "Sample.kt",
+    hunks: [{
+      startLine: 5,
+      endLine: 15,
+      target: "line_10()\nline_11()\nline_12()\nline_13()\nline_14()\nline_15()\nline_16()\nline_17()",
+      replacement: "replaced()",
+    }],
+  }],
+});
+`,
+	}, binder)
+	if err == nil || !strings.Contains(err.Error(), "target not in L5-15; exact match at L10-17") {
+		t.Fatalf("expected full multi-line range L10-17 in error, got: %v", err)
+	}
+}
+
+func TestWindowsPython3FallbackToPython(t *testing.T) {
+	if filepath.Separator != '\\' {
+		t.Skip("Windows-only python3 -> python fallback test")
+	}
+	// Only test if python is installed on PATH (and verify python3 resolves cleanly even when python3.exe is absent)
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python not installed on PATH")
+	}
+	dir := t.TempDir()
+	binder := newTestAllBinder(t, dir, nil)
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:  dir,
+		Code: `const r = await sh.run("python3", ["-c", "import sys; print(sys.version_info.major)"]); return { ok: r.ok, major: r.stdout.trim() };`,
+	}, binder)
+	if err != nil {
+		t.Fatalf("expected sh.run('python3', ...) to resolve cleanly on Windows, got: %v", err)
+	}
+	m, _ := res.Value.(map[string]any)
+	if m["ok"] != true || m["major"] != "3" {
+		t.Fatalf("unexpected python3 fallback result: %+v", m)
+	}
+}
