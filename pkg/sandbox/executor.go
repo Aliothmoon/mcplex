@@ -19,6 +19,7 @@ import (
 
 	"github.com/aliothmoon/mcplex/pkg/compiler"
 	"github.com/aliothmoon/mcplex/pkg/output"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 	"github.com/dop251/goja"
 )
 
@@ -83,13 +84,14 @@ type Binder interface {
 
 // ExecRequest describes a single PTC program invocation.
 type ExecRequest struct {
-	Title     string
-	Code      string
-	Payloads  map[string]string
-	Cwd       string
-	Timeout   time.Duration
-	MaxOps    int
-	OnOpStart func(capability, target string, seq int)
+	Title      string
+	Code       string
+	Payloads   map[string]string
+	Cwd        string
+	Workspaces *workspace.WorkspaceSet
+	Timeout    time.Duration
+	MaxOps     int
+	OnOpStart  func(capability, target string, seq int)
 }
 
 // ExecResult contains the outcome, logs, and operation trace of a PTC execution.
@@ -136,6 +138,7 @@ type ExecutionEnv struct {
 	Ctx           context.Context
 	deadlineCtx   *extendableDeadlineCtx
 	Cwd           string
+	Workspaces    *workspace.WorkspaceSet
 	VM            *goja.Runtime
 	loopCh        chan loopAction
 	deliverFn     goja.Callable
@@ -614,11 +617,18 @@ func Execute(parentCtx context.Context, req ExecRequest, binders ...Binder) (res
 	vm.SetMaxCallStackSize(MaxCallStackDepth)
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 
+	wsSet := req.Workspaces
+	if wsSet == nil && strings.TrimSpace(req.Cwd) != "" {
+		if w, wErr := workspace.FromPath(req.Cwd, "", workspace.AccessReadWrite, "cwd"); wErr == nil {
+			wsSet = workspace.NewSet(w)
+		}
+	}
 	env := &ExecutionEnv{
 		ExecID:        fmt.Sprintf("exec:%d", sandboxExecSeq.Add(1)),
 		Ctx:           ctx,
 		deadlineCtx:   dlCtx,
 		Cwd:           req.Cwd,
+		Workspaces:    wsSet,
 		VM:            vm,
 		loopCh:        make(chan loopAction, 256),
 		maxOps:        maxOps,
@@ -718,6 +728,9 @@ func Execute(parentCtx context.Context, req ExecRequest, binders ...Binder) (res
 		return nil, err
 	}
 	if err := installProcessOS(env); err != nil {
+		return nil, err
+	}
+	if err := installWorkspacesGlobal(env); err != nil {
 		return nil, err
 	}
 
@@ -1125,14 +1138,14 @@ var (
 						id,
 						edit: (pathOrSpec, hunks) => rawTx._edit(id, pathOrSpec, hunks),
 						replace: (path, target, replacement, opts) => rawTx._edit(id, path, Object.assign({}, opts || {}, { target, replacement })),
-						replaceSymbol: (path, symbol, replacement) => rawTx._replaceSymbol(id, path, symbol, replacement),
-						insertSymbol: (path, symbol, position, replacement) => rawTx._edit(id, path, { symbol, insert: position, replacement }),
-						append: (path, content) => rawTx._edit(id, path, { insert: "eof", replacement: content }),
+						replaceSymbol: (path, symbol, replacement, opts) => opts !== undefined ? rawTx._replaceSymbol(id, path, symbol, replacement, opts) : rawTx._replaceSymbol(id, path, symbol, replacement),
+						insertSymbol: (path, symbol, position, replacement, opts) => rawTx._edit(id, path, Object.assign({}, opts || {}, { symbol, insert: position, replacement })),
+						append: (path, content, opts) => rawTx._edit(id, path, Object.assign({}, opts || {}, { insert: "eof", replacement: content })),
 						write: (path, content, opts) => rawTx._write(id, path, content, opts || {}),
-						rm: (path) => rawTx._rm(id, path),
-						remove: (path) => rawTx._rm(id, path),
-						rename: (from, to) => rawTx._rename(id, from, to),
-						mv: (from, to) => rawTx._rename(id, from, to),
+						rm: (path, opts) => opts !== undefined ? rawTx._rm(id, path, opts) : rawTx._rm(id, path),
+						remove: (path, opts) => opts !== undefined ? rawTx._rm(id, path, opts) : rawTx._rm(id, path),
+						rename: (from, to, opts) => opts !== undefined ? rawTx._rename(id, from, to, opts) : rawTx._rename(id, from, to),
+						mv: (from, to, opts) => opts !== undefined ? rawTx._rename(id, from, to, opts) : rawTx._rename(id, from, to),
 						verify: (commands, opts) => rawTx._verify(id, commands, opts || {}),
 						commit: () => rawTx._commit(id),
 						rollback: () => rawTx._rollback(id),

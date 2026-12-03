@@ -102,6 +102,7 @@ type parsedRule struct {
 // Options configures a policy Engine for either standalone MCPlex or Antigravity plugin mode.
 type Options struct {
 	ExtraRoots            []string
+	ReadOnlyRoots         []string // additional workspace roots allowed for read/search/cwd only; writes are denied
 	StrictWorkspace       bool     // force allowNonWorkspaceAccess = false (confine to workspaceRoots)
 	TrustWorkspaceMCP     bool     // allow <workspace>/.agents/mcp_config.json
 	PolicyFiles           []string // explicit JSON policy files to load in order
@@ -113,6 +114,8 @@ type Options struct {
 
 type Engine struct {
 	workspaceRoots          []string
+	writeRoots              []string
+	readOnlyRoots           []string
 	allowNonWorkspaceAccess bool
 	strictConfinement       bool
 	trustWorkspaceMCP       bool
@@ -164,9 +167,46 @@ func NewEngineWithOptions(workspaceDir string, opts Options) *Engine {
 			e.workspaceRoots = append(e.workspaceRoots, abs)
 		}
 	}
-	addRoot(workspaceDir)
+	seenWrite := map[string]bool{}
+	seenRO := map[string]bool{}
+	addTypedRoot := func(p string, ro bool) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return
+		}
+		if real, rerr := evalSymlinksExisting(abs); rerr == nil {
+			abs = real
+		}
+		key := normalizeComparePath(abs)
+		if !seen[key] {
+			seen[key] = true
+			e.workspaceRoots = append(e.workspaceRoots, abs)
+		}
+		if ro {
+			if !seenRO[key] {
+				seenRO[key] = true
+				e.readOnlyRoots = append(e.readOnlyRoots, abs)
+			}
+		} else {
+			if !seenWrite[key] {
+				seenWrite[key] = true
+				e.writeRoots = append(e.writeRoots, abs)
+			}
+		}
+	}
+	_ = addRoot
+	// Register ReadOnlyRoots first so if the exact same directory is passed as read-only,
+	// write checks honor it via longest-prefix / tie-to-ro precedence.
+	for _, r := range opts.ReadOnlyRoots {
+		addTypedRoot(r, true)
+	}
+	addTypedRoot(workspaceDir, false)
 	for _, r := range extraRoots {
-		addRoot(r)
+		addTypedRoot(r, false)
 	}
 
 	home := userHomeDir()
@@ -396,6 +436,14 @@ func (e *Engine) ResolveAndCheckWrite(baseDir, targetPath string) (string, error
 			Action:   "write_file",
 			Target:   targetPath,
 			Reason:   "protected system/.git/credential path",
+		}
+	}
+	if e.isReadOnlyWorkspacePath(realPath) || e.isReadOnlyWorkspacePath(abs) {
+		return "", &PolicyError{
+			Decision: DecisionDeny,
+			Action:   "write_file",
+			Target:   targetPath,
+			Reason:   "read-only workspace",
 		}
 	}
 	// Deny read implies deny write.
@@ -1563,4 +1611,42 @@ func userHomeDir() string {
 		return canonicalizeExistingDir(h)
 	}
 	return canonicalizeExistingDir(os.Getenv("HOME"))
+}
+
+// isReadOnlyWorkspacePath reports whether realPath falls under a read-only workspace root
+// and is not overridden by a strictly deeper read-write workspace root.
+func (e *Engine) isReadOnlyWorkspacePath(realPath string) bool {
+	if e == nil || len(e.readOnlyRoots) == 0 {
+		return false
+	}
+	norm := normalizeComparePath(realPath)
+	matchLen := func(root string) int {
+		nr := strings.TrimSuffix(normalizeComparePath(root), "/")
+		if nr == "" {
+			if strings.HasPrefix(norm, "/") {
+				return 1
+			}
+			return 0
+		}
+		if norm == nr || strings.HasPrefix(norm, nr+"/") {
+			return len(nr)
+		}
+		return 0
+	}
+	bestRO := 0
+	for _, root := range e.readOnlyRoots {
+		if n := matchLen(root); n > bestRO {
+			bestRO = n
+		}
+	}
+	if bestRO == 0 {
+		return false
+	}
+	bestRW := 0
+	for _, root := range e.writeRoots {
+		if n := matchLen(root); n > bestRW {
+			bestRW = n
+		}
+	}
+	return bestRO >= bestRW
 }

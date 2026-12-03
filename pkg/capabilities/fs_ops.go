@@ -49,20 +49,27 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 	return map[string]sandbox.AsyncHostFunc{
 		// raw fs._bytes; the bootstrap exposes fs.bytes(path, opts) returning a Buffer.
 		"_bytes": func(_ context.Context, args []any) (any, error) {
-			return b.readBytes(env.Cwd, args)
+			return b.readBytes(env, args)
 		},
 		// fs.hash(path, algoOrOpts?): streams a file through Go crypto hash (sha256 default; sha512, sha1, md5)
 		// without loading it into JS memory (works on arbitrarily large binaries).
 		"hash": func(ctx context.Context, args []any) (any, error) {
-			return b.hashFile(ctx, env.Cwd, args)
+			return b.hashFile(ctx, env, args)
 		},
 		// fs.mkdir(path): creates parents too (like mkdir -p); no error if it exists.
 		"mkdir": func(_ context.Context, args []any) (any, error) {
-			p, err := requireStringArg(args, 0, "path")
+			p, opts, err := parsePathAndOpts(args)
 			if err != nil {
 				return nil, err
 			}
-			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, p)
+			if strings.TrimSpace(p) == "" {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+			}
+			resolvedP, err := resolvePathInEnv(env, p, opts)
+			if err != nil {
+				return nil, err
+			}
+			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedP)
 			if err != nil {
 				return nil, err
 			}
@@ -74,12 +81,18 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 		},
 		// fs.rm(path, { force? }): removes a file, symlink or empty dir. Non-empty dirs need approval (recursive delete).
 		"rm": func(ctx context.Context, args []any) (any, error) {
-			p, err := requireStringArg(args, 0, "path")
+			p, opts, err := parsePathAndOpts(args)
 			if err != nil {
 				return nil, err
 			}
-			opts := optsAt(args, 1)
-			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, p)
+			if strings.TrimSpace(p) == "" {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+			}
+			resolvedP, err := resolvePathInEnv(env, p, opts)
+			if err != nil {
+				return nil, err
+			}
+			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedP)
 			if err != nil {
 				return nil, err
 			}
@@ -128,11 +141,20 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if err != nil {
 				return nil, err
 			}
-			absFrom, err := b.Policy.ResolveAndCheckWrite(env.Cwd, from)
+			opts := optsAt(args, 2)
+			resolvedFrom, err := resolvePathInEnv(env, from, opts)
 			if err != nil {
 				return nil, err
 			}
-			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, to)
+			resolvedTo, err := resolvePathInEnv(env, to, opts)
+			if err != nil {
+				return nil, err
+			}
+			absFrom, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedFrom)
+			if err != nil {
+				return nil, err
+			}
+			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedTo)
 			if err != nil {
 				return nil, err
 			}
@@ -166,7 +188,15 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 				return nil, err
 			}
 			opts := optsAt(args, 2)
-			absFrom, err := b.Policy.ResolveAndCheckRead(env.Cwd, from)
+			resolvedFrom, err := resolvePathInEnv(env, from, opts)
+			if err != nil {
+				return nil, err
+			}
+			resolvedTo, err := resolvePathInEnv(env, to, opts)
+			if err != nil {
+				return nil, err
+			}
+			absFrom, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedFrom)
 			if err != nil {
 				return nil, err
 			}
@@ -175,7 +205,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 				return nil, err
 			}
 			if !info.IsDir() {
-				absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, to)
+				absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedTo)
 				if err != nil {
 					return nil, err
 				}
@@ -209,7 +239,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if !optBool(opts, "recursive", false) {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is a directory; pass { recursive: true }", from)
 			}
-			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, to)
+			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedTo)
 			if err != nil {
 				return nil, err
 			}
@@ -485,13 +515,19 @@ func countLines(f *os.File) (int, error) {
 
 // readBytes implements fs.bytes(path, { offset?, length? }) -> base64 (wrapped into a Buffer in the bootstrap).
 // A negative offset counts from the end of the file; length defaults to the rest, capped at 2MB.
-func (b *FSSearchBinder) readBytes(cwd string, args []any) (any, error) {
-	p, err := requireStringArg(args, 0, "path")
+func (b *FSSearchBinder) readBytes(env *sandbox.ExecutionEnv, args []any) (any, error) {
+	p, opts, err := parsePathAndOpts(args)
 	if err != nil {
 		return nil, err
 	}
-	opts := optsAt(args, 1)
-	abs, err := b.Policy.ResolveAndCheckRead(cwd, p)
+	if strings.TrimSpace(p) == "" {
+		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+	}
+	resolvedP, err := resolvePathInEnv(env, p, opts)
+	if err != nil {
+		return nil, err
+	}
+	abs, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedP)
 	if err != nil {
 		return nil, err
 	}
@@ -530,12 +566,14 @@ func (b *FSSearchBinder) readBytes(cwd string, args []any) (any, error) {
 }
 
 // hashFile implements streaming fs.hash(path, algoOrOpts?) -> hex/base64 digest string.
-func (b *FSSearchBinder) hashFile(ctx context.Context, cwd string, args []any) (string, error) {
+func (b *FSSearchBinder) hashFile(ctx context.Context, env *sandbox.ExecutionEnv, args []any) (string, error) {
 	if len(args) == 0 || args[0] == nil {
 		return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "missing required argument 'path'")
 	}
 	var p, algo, encoding string
+	var opts map[string]any
 	if m, ok := args[0].(map[string]any); ok {
+		opts = m
 		p = firstString(m, "path", "file", "file_path")
 		algo = firstString(m, "algo", "algorithm")
 		encoding = firstString(m, "encoding")
@@ -546,13 +584,21 @@ func (b *FSSearchBinder) hashFile(ctx context.Context, cwd string, args []any) (
 			case string:
 				algo = strings.TrimSpace(second)
 			case map[string]any:
+				opts = second
 				algo = firstString(second, "algo", "algorithm")
 				encoding = firstString(second, "encoding")
 			}
 		}
 		if len(args) > 2 && args[2] != nil {
-			if s3, ok := args[2].(string); ok && encoding == "" {
-				encoding = strings.TrimSpace(s3)
+			switch third := args[2].(type) {
+			case string:
+				if encoding == "" {
+					encoding = strings.TrimSpace(third)
+				}
+			case map[string]any:
+				if opts == nil {
+					opts = third
+				}
 			}
 		}
 	}
@@ -584,7 +630,11 @@ func (b *FSSearchBinder) hashFile(ctx context.Context, cwd string, args []any) (
 		return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "unsupported encoding %q (supported: hex, base64, base64url)", encoding)
 	}
 
-	abs, err := b.Policy.ResolveAndCheckRead(cwd, p)
+	resolvedP, err := resolvePathInEnv(env, p, opts)
+	if err != nil {
+		return "", err
+	}
+	abs, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedP)
 	if err != nil {
 		return "", err
 	}

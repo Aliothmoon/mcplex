@@ -54,13 +54,14 @@ var skippedWalkDirs = map[string]bool{
 
 // SearchHit represents a single structured search match returned to guest TypeScript.
 type SearchHit struct {
-	File    string   `json:"file"`
-	Line    int      `json:"line"`
-	Column  int      `json:"column,omitempty"`
-	Text    string   `json:"text"`
-	Before  []string `json:"before,omitempty"`
-	After   []string `json:"after,omitempty"`
-	Subtext string   `json:"match,omitempty"`
+	File      string   `json:"file"`
+	Workspace string   `json:"workspace,omitempty"`
+	Line      int      `json:"line"`
+	Column    int      `json:"column,omitempty"`
+	Text      string   `json:"text"`
+	Before    []string `json:"before,omitempty"`
+	After     []string `json:"after,omitempty"`
+	Subtext   string   `json:"match,omitempty"`
 }
 
 // FSSearchBinder exposes `fs.*` and `search.*` to guest programs.
@@ -344,12 +345,16 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if err != nil {
 				return nil, err
 			}
-			text, warn, err := b.readTextCore(env.Cwd, targetPath, opts)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			text, warn, err := b.readTextCore(env.Cwd, resolvedTarget, opts)
 			if err == nil && warn != "" {
 				env.AddWarning(warn)
 			}
 			if err == nil && b.Events.Active() {
-				absRead := targetPath
+				absRead := resolvedTarget
 				if !filepath.IsAbs(absRead) {
 					absRead = filepath.Join(env.Cwd, absRead)
 				}
@@ -381,7 +386,12 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					texts[i], errs[i] = b.readText(env.Cwd, p, opts)
+					resolved, rErr := resolvePathInEnv(env, p, opts)
+					if rErr != nil {
+						errs[i] = rErr
+						return
+					}
+					texts[i], errs[i] = b.readText(env.Cwd, resolved, opts)
 				}(i, p)
 			}
 			wg.Wait()
@@ -403,8 +413,10 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 		},
 		"write": func(ctx context.Context, args []any) (any, error) {
 			var targetPath, content, eol string
+			var opts map[string]any
 			if len(args) >= 1 {
 				if m, ok := args[0].(map[string]any); ok {
+					opts = m
 					targetPath = firstString(m, "path", "file", "file_path")
 					content = firstString(m, "content", "text", "contents", "body")
 					eol = firstString(m, "eol")
@@ -415,13 +427,18 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 							content = c
 						}
 					}
-					eol = firstString(optsAt(args, 2), "eol")
+					opts = optsAt(args, 2)
+					eol = firstString(opts, "eol")
 				}
 			}
 			if targetPath == "" {
 				return nil, errors.New("fs.write requires path and content")
 			}
-			absPath, err := b.Policy.ResolveAndCheckWrite(env.Cwd, targetPath)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -452,11 +469,18 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			}, nil
 		},
 		"stat": func(_ context.Context, args []any) (any, error) {
-			targetPath, err := requireStringArg(args, 0, "path")
+			targetPath, opts, err := parsePathAndOpts(args)
 			if err != nil {
 				return nil, err
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			if strings.TrimSpace(targetPath) == "" && firstString(opts, "workspace", "ws") == "" {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+			}
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -481,7 +505,11 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 					targetPath = "."
 				}
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -530,8 +558,10 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 		"tree": func(_ context.Context, args []any) (any, error) {
 			targetPath := "."
 			maxDepth := 2
+			var opts map[string]any
 			if len(args) > 0 && args[0] != nil {
-				p, opts, _ := parsePathAndOpts(args)
+				p, parsedOpts, _ := parsePathAndOpts(args)
+				opts = parsedOpts
 				if p != "" {
 					targetPath = p
 				}
@@ -548,7 +578,11 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if maxDepth > 5 {
 				maxDepth = 5
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -565,11 +599,18 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 	}
 	// Sync: fs.exists returns a boolean directly, so `if (fs.exists(p))` works even without `await`.
 	existsFn := func(_ context.Context, args []any) (any, error) {
-		targetPath, err := requireStringArg(args, 0, "path")
+		targetPath, opts, err := parsePathAndOpts(args)
 		if err != nil {
 			return nil, err
 		}
-		absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+		if strings.TrimSpace(targetPath) == "" && firstString(opts, "workspace", "ws") == "" {
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+		}
+		resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+		if err != nil {
+			return nil, err
+		}
+		absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 		if err != nil {
 			return nil, err // Denied / NeedsApproval: don't pretend a blocked path is missing
 		}
@@ -590,7 +631,7 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if err != nil {
 				return nil, err
 			}
-			roots, err := b.resolveSearchRoots(env.Cwd, q.path)
+			roots, err := b.resolveSearchRootsInEnv(env, q.path, q.opts)
 			if err != nil {
 				return nil, err
 			}
@@ -622,6 +663,15 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 					total += subTotal
 				}
 			}
+			if env.Workspaces != nil && env.Workspaces.IsMulti() {
+				for i := range hits {
+					absHit := hits[i].File
+					if !filepath.IsAbs(absHit) {
+						absHit = filepath.Join(env.Cwd, filepath.FromSlash(absHit))
+					}
+					hits[i].Workspace = workspaceNameForPath(env, absHit)
+				}
+			}
 			if hasUnknownCap {
 				total = -1
 			}
@@ -645,7 +695,7 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if subPath == "" {
 				subPath = "."
 			}
-			searchRoot, err := b.Policy.ResolveAndCheckRead(env.Cwd, subPath)
+			roots, err := b.resolveSearchRootsInEnv(env, subPath, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -653,9 +703,41 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if maxResults > 20000 {
 				maxResults = 20000
 			}
-			files, total, note, err := b.runGlobSearch(ctx, env.Cwd, searchRoot, pat, maxResults)
-			if err != nil {
-				return nil, err
+			var files []string
+			total := 0
+			note := ""
+			if len(roots) == 1 {
+				files, total, note, err = b.runGlobSearch(ctx, env.Cwd, roots[0], pat, maxResults)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				seen := map[string]bool{}
+				files = []string{}
+				for _, root := range roots {
+					subFiles, subTotal, subNote, gErr := b.runGlobSearch(ctx, env.Cwd, root, pat, maxResults)
+					if gErr != nil {
+						return nil, gErr
+					}
+					if note == "" && subNote != "" {
+						note = subNote
+					}
+					for _, f := range subFiles {
+						if seen[f] {
+							continue
+						}
+						seen[f] = true
+						files = append(files, f)
+					}
+					if subTotal > len(subFiles) {
+						total += subTotal - len(subFiles)
+					}
+				}
+				sort.Strings(files)
+				total += len(files)
+				if len(files) > maxResults {
+					files = files[:maxResults]
+				}
 			}
 			if total > len(files) {
 				env.AddWarning(fmt.Sprintf("search.glob: capped at %d of %d files; narrow path or pass { maxResults }", len(files), total))
@@ -664,7 +746,7 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 				env.AddWarning("search.glob: " + note)
 			}
 			if b.Events.Active() {
-				emitSearchFiles(b.Events, b.SessionID, b.RunID, "search.glob", searchRoot, pat, files, total)
+				emitSearchFiles(b.Events, b.SessionID, b.RunID, "search.glob", roots[0], pat, files, total)
 			}
 			if optBool(opts, "detail", false) {
 				items := make([]map[string]any, 0, len(files))
@@ -678,11 +760,15 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 						sz = st.Size()
 						mtimeMs = st.ModTime().UnixMilli()
 					}
-					items = append(items, map[string]any{
+					item := map[string]any{
 						"path":    rel,
 						"size":    sz,
 						"mtimeMs": mtimeMs,
-					})
+					}
+					if wsName := workspaceNameForPath(env, abs); wsName != "" {
+						item["workspace"] = wsName
+					}
+					items = append(items, item)
 				}
 				if optBool(opts, "withMeta", false) {
 					return map[string]any{"files": items, "note": note}, nil
@@ -715,6 +801,7 @@ type searchQuery struct {
 	contextLines  int
 	maxResults    int
 	mode          string // "" (hits) | "files" (rg -l) | "count" (rg -c)
+	opts          map[string]any
 }
 
 func parseSearchQuery(args []any) (searchQuery, error) {
@@ -743,6 +830,7 @@ func parseSearchQuery(args []any) (searchQuery, error) {
 	if q.pattern == "" {
 		return q, sandbox.NewHostError(sandbox.KindBadArgs, nil, "'pattern' cannot be empty")
 	}
+	q.opts = opts
 	if opts != nil {
 		if p := firstString(opts, "path", "dir", "directory"); p != "" {
 			q.path = p

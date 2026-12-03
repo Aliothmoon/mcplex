@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aliothmoon/mcplex/pkg/capabilities"
@@ -23,6 +24,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/skill"
 	"github.com/aliothmoon/mcplex/pkg/tasks"
 	"github.com/aliothmoon/mcplex/pkg/version"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 const (
@@ -43,6 +45,8 @@ type jsonRPCRequest struct {
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
 }
 
 type jsonRPCResponse struct {
@@ -84,13 +88,23 @@ type inFlightEntry struct {
 }
 
 // Server speaks MCP JSON-RPC 2.0 over stdio (NDJSON & Content-Length) and Streamable HTTP.
+type clientRPCResult struct {
+	Result json.RawMessage
+	Error  *rpcError
+}
+
 type Server struct {
-	Engine      *ptcruntime.Engine
-	opts        ServerOptions
-	wMu         sync.Mutex
-	inFlightMu  sync.Mutex
-	inFlightSeq uint64
-	inFlight    map[string]inFlightEntry
+	Engine              *ptcruntime.Engine
+	opts                ServerOptions
+	wMu                 sync.Mutex
+	inFlightMu          sync.Mutex
+	inFlightSeq         uint64
+	inFlight            map[string]inFlightEntry
+	clientMu            sync.Mutex
+	clientReqSeq        atomic.Int64
+	clientSupportsRoots atomic.Bool
+	stdioSend           func(payload any)
+	pendingClient       map[string]chan clientRPCResult
 }
 
 // NewServer wraps an Engine in an MCP server with default options.
@@ -104,9 +118,10 @@ func NewServerWithOptions(engine *ptcruntime.Engine, opts ServerOptions) *Server
 		opts.ServerName = ServerName
 	}
 	return &Server{
-		Engine:   engine,
-		opts:     opts,
-		inFlight: map[string]inFlightEntry{},
+		Engine:        engine,
+		opts:          opts,
+		inFlight:      map[string]inFlightEntry{},
+		pendingClient: map[string]chan clientRPCResult{},
 	}
 }
 
@@ -130,6 +145,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	tmp := make([]byte, 32*1024)
 	var inFlight sync.WaitGroup
 
+	var lastUseCL atomic.Bool
 	writeResp := func(payload any, useContentLength bool) {
 		raw, err := json.Marshal(payload)
 		if err != nil {
@@ -146,39 +162,31 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			_, _ = out.Write([]byte("\n"))
 		}
 	}
+	s.clientMu.Lock()
+	s.stdioSend = func(payload any) {
+		writeResp(payload, lastUseCL.Load())
+	}
+	s.clientMu.Unlock()
+	defer func() {
+		s.clientMu.Lock()
+		s.stdioSend = nil
+		s.clientMu.Unlock()
+	}()
+	origWriteResp := writeResp
+	writeResp = func(payload any, useContentLength bool) {
+		lastUseCL.Store(useContentLength)
+		origWriteResp(payload, useContentLength)
+	}
 
 	dispatch := func(rawJSON []byte, useContentLength bool) {
 		trimmed := bytes.TrimSpace(rawJSON)
 		if len(trimmed) == 0 {
 			return
 		}
-		inFlight.Add(1)
-		go func(data []byte) {
-			defer inFlight.Done()
-			if data[0] == '[' {
-				var batch []jsonRPCRequest
-				if err := json.Unmarshal(data, &batch); err != nil || len(batch) == 0 {
-					writeResp(jsonRPCResponse{
-						JSONRPC: "2.0",
-						ID:      json.RawMessage("null"),
-						Error:   &rpcError{Code: -32600, Message: "Invalid Request"},
-					}, useContentLength)
-					return
-				}
-				var replies []jsonRPCResponse
-				for _, req := range batch {
-					if resp := s.handleSingle(ctx, req); resp != nil {
-						replies = append(replies, *resp)
-					}
-				}
-				if len(replies) > 0 {
-					writeResp(replies, useContentLength)
-				}
-				return
-			}
-
+		dataCopy := append([]byte(nil), trimmed...)
+		if dataCopy[0] != '[' {
 			var req jsonRPCRequest
-			if err := json.Unmarshal(data, &req); err != nil {
+			if err := json.Unmarshal(dataCopy, &req); err != nil {
 				writeResp(jsonRPCResponse{
 					JSONRPC: "2.0",
 					ID:      json.RawMessage("null"),
@@ -186,10 +194,45 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 				}, useContentLength)
 				return
 			}
-			if resp := s.handleSingle(ctx, req); resp != nil {
-				writeResp(*resp, useContentLength)
+			// Run initialize synchronously so session workspaces & capabilities are committed
+			// before any pipelined notifications/initialized or tools/call messages execute.
+			if req.Method == "initialize" {
+				if resp := s.handleSingle(ctx, req); resp != nil {
+					writeResp(*resp, useContentLength)
+				}
+				return
 			}
-		}(append([]byte(nil), trimmed...))
+			inFlight.Add(1)
+			go func(r jsonRPCRequest) {
+				defer inFlight.Done()
+				if resp := s.handleSingle(ctx, r); resp != nil {
+					writeResp(*resp, useContentLength)
+				}
+			}(req)
+			return
+		}
+		inFlight.Add(1)
+		go func(data []byte) {
+			defer inFlight.Done()
+			var batch []jsonRPCRequest
+			if err := json.Unmarshal(data, &batch); err != nil || len(batch) == 0 {
+				writeResp(jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &rpcError{Code: -32600, Message: "Invalid Request"},
+				}, useContentLength)
+				return
+			}
+			var replies []jsonRPCResponse
+			for _, req := range batch {
+				if resp := s.handleSingle(ctx, req); resp != nil {
+					replies = append(replies, *resp)
+				}
+			}
+			if len(replies) > 0 {
+				writeResp(replies, useContentLength)
+			}
+		}(dataCopy)
 	}
 
 	// skipBody counts bytes of an oversized Content-Length body still to be discarded, so the body of a rejected
@@ -457,14 +500,26 @@ func canonicalIDKey(raw json.RawMessage) string {
 func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCResponse {
 	sid := ptcruntime.SessionIDFromContext(ctx)
 	if len(req.ID) == 0 {
-		if req.Method == "notifications/cancelled" {
+		switch req.Method {
+		case "notifications/cancelled":
 			var cancelParams struct {
 				RequestID json.RawMessage `json:"requestId"`
 			}
 			if json.Unmarshal(req.Params, &cancelParams) == nil && len(cancelParams.RequestID) > 0 {
 				s.cancelInFlight(sid, cancelParams.RequestID)
 			}
+		case "notifications/initialized":
+			if sid == "" && s.clientSupportsRoots.Load() {
+				go s.refreshStdioRoots(ctx)
+			}
+		case "notifications/roots/list_changed":
+			if sid == "" {
+				go s.refreshStdioRoots(ctx)
+			}
 		}
+		return nil
+	}
+	if req.Method == "" && s.deliverClientResponse(req.ID, req.Result, req.Error) {
 		return nil
 	}
 	reqCtx, reqCancel := context.WithCancel(ctx)
@@ -490,6 +545,11 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 				Name    string `json:"name"`
 				Version string `json:"version"`
 			} `json:"clientInfo"`
+			Capabilities struct {
+				Roots *struct {
+					ListChanged bool `json:"listChanged"`
+				} `json:"roots"`
+			} `json:"capabilities"`
 			RootPath         string `json:"rootPath"`
 			RootURI          string `json:"rootUri"`
 			WorkspaceFolders []struct {
@@ -498,8 +558,11 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 			} `json:"workspaceFolders"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
-		if ws := extractInitWorkspace(params.RootPath, params.RootURI, params.WorkspaceFolders); ws != "" && s.Engine != nil {
-			s.Engine.SetSessionClientWorkspace(sid, ws)
+		if sid == "" && params.Capabilities.Roots != nil {
+			s.clientSupportsRoots.Store(true)
+		}
+		if wsList := extractInitWorkspaces(params.RootPath, params.RootURI, params.WorkspaceFolders); len(wsList) > 0 && s.Engine != nil {
+			s.Engine.SetSessionWorkspaces(sid, wsList...)
 		}
 		if sid != "" && s.Engine != nil && s.Engine.EventHub() != nil {
 			if name := strings.TrimSpace(params.ClientInfo.Name); name != "" {
@@ -524,8 +587,18 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 				"version": s.serverVersion(),
 			},
 		}
-		if strings.TrimSpace(s.opts.Instructions) != "" {
-			result["instructions"] = s.opts.Instructions
+		inst := strings.TrimSpace(s.opts.Instructions)
+		if s.Engine != nil {
+			if wsNote := s.Engine.EffectiveWorkspaces(sid).FormatInstructions(); wsNote != "" {
+				if inst != "" {
+					inst += "\n\n" + wsNote
+				} else {
+					inst = wsNote
+				}
+			}
+		}
+		if inst != "" {
+			result["instructions"] = inst
 		}
 		return &jsonRPCResponse{
 			JSONRPC: "2.0",
@@ -668,6 +741,15 @@ func (s *Server) execToolDefinition() map[string]any {
 				"cwd": map[string]any{
 					"type":        "string",
 					"description": cwdDesc,
+				},
+				"workspace": map[string]any{
+					"type":        "string",
+					"description": "Optional mounted workspace alias to run in (e.g. 'mcplex'); overrides primary workspace.",
+				},
+				"workspaces": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional list of active workspace roots (paths or 'alias=path[:ro]') for multi-repo access; use workspaces.path(name, rel), { workspace }, or @alias/rel inside code.",
 				},
 				"title": map[string]any{
 					"type":        "string",
@@ -886,7 +968,16 @@ func (s *Server) readToolDefinition() map[string]any {
 				},
 				"cwd": map[string]any{
 					"type":        "string",
-					"description": "Optional workspace root directory override.",
+					"description": "Optional workspace root directory or mounted alias override.",
+				},
+				"workspace": map[string]any{
+					"type":        "string",
+					"description": "Optional mounted workspace alias to resolve relative path against.",
+				},
+				"workspaces": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional active workspace roots (paths or 'alias=path[:ro]').",
 				},
 				"startLine": map[string]any{
 					"type":        "integer",
@@ -937,7 +1028,16 @@ func (s *Server) spawnToolDefinition() map[string]any {
 				},
 				"cwd": map[string]any{
 					"type":        "string",
-					"description": "Optional working directory (defaults to server --cwd or client root).",
+					"description": "Optional working directory or mounted workspace alias (defaults to server primary workspace or client root).",
+				},
+				"workspace": map[string]any{
+					"type":        "string",
+					"description": "Optional mounted workspace alias to run the command in.",
+				},
+				"workspaces": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional active workspace roots (paths or 'alias=path[:ro]').",
 				},
 				"shell": map[string]any{
 					"type":        "string",
@@ -1032,18 +1132,124 @@ func extractInitWorkspace(rootPath, rootURI string, folders []struct {
 	URI  string `json:"uri"`
 	Name string `json:"name"`
 }) string {
-	if strings.TrimSpace(rootPath) != "" {
-		return strings.TrimSpace(rootPath)
+	list := extractInitWorkspaces(rootPath, rootURI, folders)
+	if len(list) > 0 {
+		return list[0].Path
 	}
-	if p := fileURIToPath(rootURI); p != "" {
-		return p
+	return ""
+}
+
+func extractInitWorkspaces(rootPath, rootURI string, folders []struct {
+	URI  string `json:"uri"`
+	Name string `json:"name"`
+}) []workspace.Workspace {
+	var out []workspace.Workspace
+	add := func(pathStr, name string) {
+		p := strings.TrimSpace(pathStr)
+		if p == "" {
+			return
+		}
+		if w, err := workspace.FromPath(p, name, workspace.AccessReadWrite, "init"); err == nil {
+			out = append(out, w)
+		}
 	}
 	for _, f := range folders {
 		if p := fileURIToPath(f.URI); p != "" {
-			return p
+			add(p, f.Name)
 		}
 	}
-	return ""
+	if len(out) == 0 {
+		if strings.TrimSpace(rootPath) != "" {
+			add(rootPath, "")
+		} else if p := fileURIToPath(rootURI); p != "" {
+			add(p, "")
+		}
+	}
+	return out
+}
+
+func (s *Server) deliverClientResponse(rawID json.RawMessage, result json.RawMessage, rpcErr *rpcError) bool {
+	key := canonicalIDKey(rawID)
+	s.clientMu.Lock()
+	ch, ok := s.pendingClient[key]
+	if ok {
+		delete(s.pendingClient, key)
+	}
+	s.clientMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- clientRPCResult{Result: result, Error: rpcErr}:
+	default:
+	}
+	return true
+}
+
+func (s *Server) refreshStdioRoots(ctx context.Context) {
+	if s.Engine == nil {
+		return
+	}
+	s.clientMu.Lock()
+	send := s.stdioSend
+	s.clientMu.Unlock()
+	if send == nil {
+		return
+	}
+	idStr := fmt.Sprintf("mcplex-roots-%d", s.clientReqSeq.Add(1))
+	rawID, _ := json.Marshal(idStr)
+	key := canonicalIDKey(rawID)
+	ch := make(chan clientRPCResult, 1)
+
+	s.clientMu.Lock()
+	if s.pendingClient == nil {
+		s.pendingClient = map[string]chan clientRPCResult{}
+	}
+	s.pendingClient[key] = ch
+	s.clientMu.Unlock()
+
+	defer func() {
+		s.clientMu.Lock()
+		delete(s.pendingClient, key)
+		s.clientMu.Unlock()
+	}()
+
+	send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      idStr,
+		"method":  "roots/list",
+	})
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case resp := <-ch:
+		if resp.Error != nil || len(resp.Result) == 0 {
+			return
+		}
+		var parsed struct {
+			Roots []struct {
+				URI  string `json:"uri"`
+				Name string `json:"name"`
+			} `json:"roots"`
+		}
+		if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+			return
+		}
+		var list []workspace.Workspace
+		for _, r := range parsed.Roots {
+			if p := fileURIToPath(r.URI); p != "" {
+				if w, wErr := workspace.FromPath(p, r.Name, workspace.AccessReadWrite, "mcp_roots"); wErr == nil {
+					list = append(list, w)
+				}
+			}
+		}
+		if len(list) > 0 {
+			s.Engine.SetSessionWorkspaces("", list...)
+		}
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 func fileURIToPath(raw string) string {

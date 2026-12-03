@@ -123,7 +123,19 @@ By default, `mcplex serve` runs with `--tools all` and exposes **5 orthogonal to
 | `git` | Read-only `status`, `diff`, `log`, `show`, `blame`, `query` |
 | `sh` | Policy-checked `exec`, `run` (no shell quoting), `checks` (concurrent check pool returning `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`) |
 | `tasks` | Background task & daemon orchestration from inside scripts: `spawn`, `list`, `status`, `logs`, `wait` (`expect` regex), `input`, `kill`, `killAll` |
+| `workspaces` | Multi-workspace registry: `primary`, `paths`, `list()`, `get(name)`, `path(name, ...rel)`; pass `{ workspace }` / `{ workspaces: [...] \| "all" }` or `@alias/rel` across `fs`/`search`/`ast`/`edit`/`tx`/`git`/`sh`/`tasks` (supports `:ro` read-only mounts) |
 | `state` | Sync `get`, `set`, `delete`, `keys`, `clear`, and key-bound `page(key, n, size?)` |
 | `tools` & `mcp` | Built-in + active live `tools/list` discovery and pooled stdio/HTTP proxy for downstream MCP servers (`mcp.<server>.<tool>(args)`) |
+
+### Multi-Workspace Support (`--workspace` / `-w` & MCP `roots`)
+
+Mount multiple repositories or read-only reference directories in a single session (first is primary; `--cwd` remains 100% compatible):
+
+```bash
+mcplex serve -w app=/path/to/app -w core=/path/to/core -w docs=/path/to/docs:ro --strict-root
+```
+
+- **MCP `roots`**: automatically ingests `initialize.workspaceFolders`, queries stdio `roots/list`, and updates live on `notifications/roots/list_changed`.
+- **Safe defaults**: `search.rg` / `search.glob` stay scoped to the primary workspace unless `{ workspace }`, `{ workspaces: [...] | "all" }`, or `@alias/rel` is passed; writes to `:ro` workspaces are rejected with `Denied`.
 
 Print the complete embedded Skill guide anytime with `mcplex skill`.

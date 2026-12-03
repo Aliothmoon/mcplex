@@ -20,6 +20,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 const (
@@ -31,14 +32,16 @@ const (
 
 // DirectReadRequest represents arguments for the standalone MCP `read` tool.
 type DirectReadRequest struct {
-	Path        string `json:"path"`
-	Cwd         string `json:"cwd,omitempty"`
-	StartLine   int    `json:"startLine,omitempty"`
-	EndLine     int    `json:"endLine,omitempty"`
-	Tail        int    `json:"tail,omitempty"`
-	ByteOffset  int    `json:"byteOffset,omitempty"`
-	LineNumbers *bool  `json:"lineNumbers,omitempty"`
-	MaxBytes    int    `json:"maxBytes,omitempty"`
+	Path        string          `json:"path"`
+	Cwd         string          `json:"cwd,omitempty"`
+	Workspace   string          `json:"workspace,omitempty"`
+	Workspaces  workspace.Specs `json:"workspaces,omitempty"`
+	StartLine   int             `json:"startLine,omitempty"`
+	EndLine     int             `json:"endLine,omitempty"`
+	Tail        int             `json:"tail,omitempty"`
+	ByteOffset  int             `json:"byteOffset,omitempty"`
+	LineNumbers *bool           `json:"lineNumbers,omitempty"`
+	MaxBytes    int             `json:"maxBytes,omitempty"`
 }
 
 // DirectReadResult holds formatted text output and optional multimodal image payload for MCP content blocks.

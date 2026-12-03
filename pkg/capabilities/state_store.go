@@ -76,13 +76,19 @@ func normalizeWorkspaceHashKeyForOS(workspaceDir, goos string) string {
 
 // NewStateStore creates or loads a workspace-scoped state store under dataDir.
 func NewStateStore(dataDir, workspaceDir string) *StateStore {
+	return NewStateStoreForKey(dataDir, normalizeWorkspaceHashKeyForOS(workspaceDir, runtime.GOOS))
+}
+
+// NewStateStoreForKey creates or loads a state store keyed by an explicit canonical cache key
+// (single-workspace keys match NewStateStore identically; multi-workspace keys share state across primary switches).
+func NewStateStoreForKey(dataDir, cacheKey string) *StateStore {
 	s := &StateStore{
 		dataDir:       dataDir,
 		entries:       map[string]stateEntry{},
 		sessionSpills: map[string]*sessionSpillBucket{},
 	}
 	if dataDir != "" {
-		h := sha256.Sum256([]byte(normalizeWorkspaceHashKeyForOS(workspaceDir, runtime.GOOS)))
+		h := sha256.Sum256([]byte(cacheKey))
 		id := hex.EncodeToString(h[:8])
 		sessDir := filepath.Join(dataDir, "sessions")
 		_ = os.MkdirAll(sessDir, 0o755)

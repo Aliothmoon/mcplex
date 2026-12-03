@@ -23,6 +23,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 const (
@@ -55,6 +56,8 @@ const (
 type StartRequest struct {
 	Command    string            `json:"command"`
 	Cwd        string            `json:"cwd,omitempty"`
+	Workspace  string            `json:"workspace,omitempty"`
+	Workspaces workspace.Specs   `json:"workspaces,omitempty"`
 	Shell      string            `json:"shell,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Daemon     bool              `json:"daemon,omitempty"`

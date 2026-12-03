@@ -37,6 +37,7 @@ type EditHunk struct {
 // FileEditSpec describes edits or creation for one file.
 type FileEditSpec struct {
 	Path      string     `json:"path"`
+	Workspace string     `json:"workspace,omitempty"`
 	Hunks     []EditHunk `json:"hunks,omitempty"`
 	Create    *string    `json:"create,omitempty"`
 	Overwrite bool       `json:"overwrite,omitempty"`
@@ -134,16 +135,32 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if len(args) == 0 || args[0] == nil {
 				return nil, errors.New("edit.apply requires an options object or array of file edits")
 			}
-			specs, dryRun, bestEffort, verifyCmd, err := parseEditApplyArgs(args)
+			specs, dryRun, bestEffort, verifyCmd, topWorkspace, err := parseEditApplyArgs(args)
 			if err != nil {
 				return nil, err
 			}
-			res, err := b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, specs, dryRun, bestEffort, nil)
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, specs)
+			if err != nil {
+				return nil, err
+			}
+			res, err := b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, dryRun, bestEffort, nil)
 			if err != nil {
 				return nil, err
 			}
 			if verifyCmd != "" && !dryRun && b.ShellRunner != nil {
-				vRes, vErr := b.ShellRunner.RunSingleCommand(ctx, env.Cwd, verifyCmd, 60, true, true)
+				verifyCwd := env.Cwd
+				if topWorkspace != "" {
+					rawDir, dErr := resolveDirInEnv(env, "", map[string]any{"workspace": topWorkspace})
+					if dErr != nil {
+						return nil, dErr
+					}
+					checkedDir, pErr := b.Policy.ResolveAndCheckRead(env.Cwd, rawDir)
+					if pErr != nil {
+						return nil, pErr
+					}
+					verifyCwd = checkedDir
+				}
+				vRes, vErr := b.ShellRunner.RunSingleCommand(ctx, verifyCwd, verifyCmd, 60, true, true)
 				if vErr != nil {
 					return nil, vErr
 				}
@@ -166,7 +183,8 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 				opts, _ = args[3].(map[string]any)
 			}
 			spec := FileEditSpec{
-				Path: p,
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
 				Hunks: []EditHunk{{
 					Target:      target,
 					EndTarget:   firstString(opts, "endTarget", "end_target"),
@@ -178,7 +196,11 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 					Symbol:      firstString(opts, "symbol", "in"),
 				}},
 			}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, nil)
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, nil)
 		},
 		"replaceSymbol": func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 3 {
@@ -193,15 +215,21 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if strings.TrimSpace(sym) == "" {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "edit.replaceSymbol requires non-empty symbol")
 			}
+			opts := optsAt(args, 3)
 			spec := FileEditSpec{
-				Path: p,
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
 				Hunks: []EditHunk{{
 					Symbol:        sym,
 					ReplaceSymbol: true,
 					Replacement:   repl,
 				}},
 			}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, nil)
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, nil)
 		},
 		"insertSymbol": func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 4 {
@@ -221,15 +249,21 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if canonMode == "eof" || strings.TrimSpace(sym) == "" {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "edit.insertSymbol requires non-empty symbol and position 'after' | 'before' | 'inside' (use edit.append for EOF)")
 			}
+			opts := optsAt(args, 4)
 			spec := FileEditSpec{
-				Path: p,
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
 				Hunks: []EditHunk{{
 					Symbol:      sym,
 					Insert:      canonMode,
 					Replacement: repl,
 				}},
 			}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, nil)
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, nil)
 		},
 		"append": func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 2 {
@@ -240,14 +274,20 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if !ok || strings.TrimSpace(content) == "" {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "edit.append requires a non-empty content string")
 			}
+			opts := optsAt(args, 2)
 			spec := FileEditSpec{
-				Path: p,
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
 				Hunks: []EditHunk{{
 					Insert:      "eof",
 					Replacement: content,
 				}},
 			}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, nil)
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, nil)
 		},
 	}
 
@@ -285,9 +325,13 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if err != nil {
 				return nil, err
 			}
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, specs)
+			if err != nil {
+				return nil, err
+			}
 			txMu.Lock()
 			defer txMu.Unlock()
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, specs, false, false, tx)
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, tx)
 		},
 		"_replaceSymbol": func(ctx context.Context, args []any) (any, error) {
 			id, _ := requireStringArg(args, 0, "id")
@@ -303,6 +347,20 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if strings.TrimSpace(sym) == "" {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "t.replaceSymbol requires non-empty symbol")
 			}
+			opts := optsAt(args, 4)
+			spec := FileEditSpec{
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
+				Hunks: []EditHunk{{
+					Symbol:        sym,
+					ReplaceSymbol: true,
+					Replacement:   repl,
+				}},
+			}
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
 			txMu.Lock()
 			tx, active := txMap[id]
 			if !active || tx.committed || tx.rolledBack {
@@ -310,15 +368,7 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 				return nil, fmt.Errorf("transaction '%s' is not active", id)
 			}
 			defer txMu.Unlock()
-			spec := FileEditSpec{
-				Path: p,
-				Hunks: []EditHunk{{
-					Symbol:        sym,
-					ReplaceSymbol: true,
-					Replacement:   repl,
-				}},
-			}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, tx)
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, tx)
 		},
 		"_write": func(ctx context.Context, args []any) (any, error) {
 			id, _ := requireStringArg(args, 0, "id")
@@ -327,7 +377,19 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			}
 			p, _ := args[1].(string)
 			content, _ := args[2].(string)
-			eol := firstString(optsAt(args, 3), "eol")
+			opts := optsAt(args, 3)
+			eol := firstString(opts, "eol")
+			spec := FileEditSpec{
+				Path:      p,
+				Workspace: firstString(opts, "workspace", "ws"),
+				Create:    &content,
+				Overwrite: true,
+				EOL:       eol,
+			}
+			resolvedSpecs, err := resolveEditSpecsInEnv(env, []FileEditSpec{spec})
+			if err != nil {
+				return nil, err
+			}
 			txMu.Lock()
 			tx, ok := txMap[id]
 			if !ok || tx.committed || tx.rolledBack {
@@ -335,8 +397,7 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 				return nil, fmt.Errorf("transaction '%s' is not active", id)
 			}
 			defer txMu.Unlock()
-			spec := FileEditSpec{Path: p, Create: &content, Overwrite: true, EOL: eol}
-			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, []FileEditSpec{spec}, false, false, tx)
+			return b.applyFileSpecsWithOwner(ctx, env.Cwd, env.ExecID, resolvedSpecs, false, false, tx)
 		},
 		"_verify": func(ctx context.Context, args []any) (any, error) {
 			id, _ := requireStringArg(args, 0, "id")
@@ -360,7 +421,7 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			}
 			warnChecksTimeoutUnit(env, "t.verify", checkArgs)
 			extendDeadlineForChecks(env, "t.verify", checkArgs)
-			res, err := b.ShellRunner.RunChecksBatch(ctx, env.Cwd, checkArgs)
+			res, err := b.ShellRunner.RunChecksBatchInEnv(ctx, env, checkArgs)
 			if err != nil {
 				return nil, err
 			}
@@ -428,7 +489,11 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if !ok || tx.committed || tx.rolledBack {
 				return nil, fmt.Errorf("transaction '%s' is not active", id)
 			}
-			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, p)
+			resolvedP, err := resolvePathInEnv(env, p, optsAt(args, 2))
+			if err != nil {
+				return nil, err
+			}
+			abs, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedP)
 			if err != nil {
 				return nil, err
 			}
@@ -477,11 +542,20 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if !ok || tx.committed || tx.rolledBack {
 				return nil, fmt.Errorf("transaction '%s' is not active", id)
 			}
-			absFrom, err := b.Policy.ResolveAndCheckWrite(env.Cwd, from)
+			opts := optsAt(args, 3)
+			resolvedFrom, err := resolvePathInEnv(env, from, opts)
 			if err != nil {
 				return nil, err
 			}
-			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, to)
+			resolvedTo, err := resolvePathInEnv(env, to, opts)
+			if err != nil {
+				return nil, err
+			}
+			absFrom, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedFrom)
+			if err != nil {
+				return nil, err
+			}
+			absTo, err := b.Policy.ResolveAndCheckWrite(env.Cwd, resolvedTo)
 			if err != nil {
 				return nil, err
 			}
@@ -2876,36 +2950,68 @@ func runeBigrams(s string) map[string]struct{} {
 	return out
 }
 
-func parseEditApplyArgs(args []any) (specs []FileEditSpec, dryRun bool, bestEffort bool, verifyCmd string, err error) {
+func resolveEditSpecsInEnv(env *sandbox.ExecutionEnv, specs []FileEditSpec) ([]FileEditSpec, error) {
+	out := make([]FileEditSpec, len(specs))
+	for i, sp := range specs {
+		var opts map[string]any
+		if sp.Workspace != "" {
+			opts = map[string]any{"workspace": sp.Workspace}
+		}
+		resolved, err := resolvePathInEnv(env, sp.Path, opts)
+		if err != nil {
+			return nil, err
+		}
+		sp.Path = resolved
+		sp.Workspace = ""
+		out[i] = sp
+	}
+	return out, nil
+}
+
+func parseEditApplyArgs(args []any) (specs []FileEditSpec, dryRun bool, bestEffort bool, verifyCmd string, topWorkspace string, err error) {
 	if arr, ok := args[0].([]any); ok {
 		specs, err = decodeFileSpecs(arr)
-		return specs, false, false, "", err
+		return specs, false, false, "", "", err
 	}
 	m, ok := args[0].(map[string]any)
 	if !ok {
-		return nil, false, false, "", errors.New("edit.apply argument must be an object or array")
+		return nil, false, false, "", "", errors.New("edit.apply argument must be an object or array")
 	}
 	dryRun = optBool(m, "dryRun", false)
 	bestEffort = optBool(m, "bestEffort", false)
 	verifyCmd = firstString(m, "verify")
+	topWorkspace = firstString(m, "workspace", "ws")
 	if editsRaw, hasEdits := m["edits"].([]any); hasEdits {
 		// Distinguish `{ path, edits: [{ oldText, newText }] }` (single-file) vs `{ edits: [{ path, hunks }] }` (multi-file)
 		if topPath := firstString(m, "path", "file"); topPath != "" {
 			hunks, hErr := decodeHunks(editsRaw)
 			if hErr != nil {
-				return nil, false, false, "", hErr
+				return nil, false, false, "", "", hErr
 			}
-			return []FileEditSpec{{Path: topPath, Hunks: hunks}}, dryRun, bestEffort, verifyCmd, nil
+			return []FileEditSpec{{Path: topPath, Workspace: topWorkspace, Hunks: hunks}}, dryRun, bestEffort, verifyCmd, topWorkspace, nil
 		}
 		specs, err = decodeFileSpecs(editsRaw)
-		return specs, dryRun, bestEffort, verifyCmd, err
+		if err != nil {
+			return nil, false, false, "", "", err
+		}
+		if topWorkspace != "" {
+			for i := range specs {
+				if specs[i].Workspace == "" {
+					specs[i].Workspace = topWorkspace
+				}
+			}
+		}
+		return specs, dryRun, bestEffort, verifyCmd, topWorkspace, nil
 	}
 	// Single-file `{ path, hunks: [...] }` or `{ path, target, replacement }`
 	sp, sErr := decodeSingleFileMap(m)
 	if sErr != nil {
-		return nil, false, false, "", sErr
+		return nil, false, false, "", "", sErr
 	}
-	return []FileEditSpec{sp}, dryRun, bestEffort, verifyCmd, nil
+	if sp.Workspace == "" {
+		sp.Workspace = topWorkspace
+	}
+	return []FileEditSpec{sp}, dryRun, bestEffort, verifyCmd, topWorkspace, nil
 }
 
 func parseTxEditArgs(args []any) ([]FileEditSpec, error) {
@@ -2921,17 +3027,17 @@ func parseTxEditArgs(args []any) ([]FileEditSpec, error) {
 			if err != nil {
 				return nil, err
 			}
-			return []FileEditSpec{{Path: s, Hunks: hunks}}, nil
+			return []FileEditSpec{{Path: s, Workspace: firstString(optsAt(args, 2), "workspace", "ws"), Hunks: hunks}}, nil
 		}
 		if m, isMap := args[1].(map[string]any); isMap {
 			h, err := decodeSingleHunk(m)
 			if err != nil {
 				return nil, err
 			}
-			return []FileEditSpec{{Path: s, Hunks: []EditHunk{h}}}, nil
+			return []FileEditSpec{{Path: s, Workspace: firstString(m, "workspace", "ws"), Hunks: []EditHunk{h}}}, nil
 		}
 	}
-	specs, _, _, _, err := parseEditApplyArgs(args)
+	specs, _, _, _, _, err := parseEditApplyArgs(args)
 	return specs, err
 }
 
@@ -2956,6 +3062,7 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 	if p == "" {
 		return FileEditSpec{}, errors.New("file edit requires 'path'")
 	}
+	ws := firstString(m, "workspace", "ws")
 	if createVal, hasCreate := m["create"]; hasCreate && createVal != nil {
 		if _, hasAppend := m["append"]; hasAppend {
 			return FileEditSpec{}, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s: 'create' cannot be combined with 'append'", p)
@@ -2966,6 +3073,7 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 		}
 		return FileEditSpec{
 			Path:      p,
+			Workspace: ws,
 			Create:    &cs,
 			Overwrite: optBool(m, "overwrite", false),
 			EOL:       firstString(m, "eol"),
@@ -2992,7 +3100,7 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 		if appendHunk != nil {
 			hunks = append(hunks, *appendHunk)
 		}
-		return FileEditSpec{Path: p, Hunks: hunks}, nil
+		return FileEditSpec{Path: p, Workspace: ws, Hunks: hunks}, nil
 	}
 	if eRaw, ok := m["edits"].([]any); ok {
 		hunks, err := decodeHunks(eRaw)
@@ -3002,7 +3110,7 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 		if appendHunk != nil {
 			hunks = append(hunks, *appendHunk)
 		}
-		return FileEditSpec{Path: p, Hunks: hunks}, nil
+		return FileEditSpec{Path: p, Workspace: ws, Hunks: hunks}, nil
 	}
 	if appendHunk != nil {
 		hasInlineHunk := false
@@ -3013,13 +3121,13 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 			}
 		}
 		if !hasInlineHunk {
-			return FileEditSpec{Path: p, Hunks: []EditHunk{*appendHunk}}, nil
+			return FileEditSpec{Path: p, Workspace: ws, Hunks: []EditHunk{*appendHunk}}, nil
 		}
 		h, err := decodeSingleHunk(m)
 		if err != nil {
 			return FileEditSpec{}, err
 		}
-		return FileEditSpec{Path: p, Hunks: []EditHunk{h, *appendHunk}}, nil
+		return FileEditSpec{Path: p, Workspace: ws, Hunks: []EditHunk{h, *appendHunk}}, nil
 	}
 
 	// Inline single hunk on the file object itself
@@ -3027,7 +3135,7 @@ func decodeSingleFileMap(m map[string]any) (FileEditSpec, error) {
 	if err != nil {
 		return FileEditSpec{}, err
 	}
-	return FileEditSpec{Path: p, Hunks: []EditHunk{h}}, nil
+	return FileEditSpec{Path: p, Workspace: ws, Hunks: []EditHunk{h}}, nil
 }
 
 func decodeHunks(arr []any) ([]EditHunk, error) {

@@ -24,6 +24,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 	"github.com/aliothmoon/mcplex/pkg/tasks"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 // LiveStatus is written atomically to `${PLUGIN_DATA}/live-status.json` for `agy-ptc statusline`.
@@ -42,8 +43,9 @@ type LiveStatus struct {
 type EngineOptions struct {
 	DataDir               string
 	DefaultCwd            string
-	DefaultMaxOutputBytes int  // 0 -> output.DefaultInlineMaxBytes (9600)
-	StrictWorkspace       bool // confine all file/shell access strictly to workspace + ExtraRoots
+	Workspaces            []workspace.Workspace // ordered multi-workspace mounts (first is primary; supersedes DefaultCwd when set)
+	DefaultMaxOutputBytes int                   // 0 -> output.DefaultInlineMaxBytes (9600)
+	StrictWorkspace       bool                  // confine all file/shell access strictly to workspace + ExtraRoots
 	ExtraRoots            []string
 	PolicyFiles           []string
 	MCPConfigPaths        []string
@@ -59,7 +61,8 @@ type Engine struct {
 	dataDir               string
 	defaultCwd            string
 	explicitDefaultCwd    bool
-	sessionWorkspaces     map[string]string
+	defaultWorkspaces     *workspace.WorkspaceSet
+	sessionWorkspaces     map[string]*workspace.WorkspaceSet
 	defaultMaxOutputBytes int
 	strictWorkspace       bool
 	extraRoots            []string
@@ -97,11 +100,45 @@ func NewEngine(dataDir, defaultCwd string) *Engine {
 
 // NewEngineWithOptions creates a runtime engine with explicit host profile options.
 func NewEngineWithOptions(opts EngineOptions) *Engine {
-	explicitDefaultCwd := strings.TrimSpace(opts.DefaultCwd) != "" && !isPluginInstallDir(opts.DefaultCwd)
+	var initList []workspace.Workspace
+	for _, w := range opts.Workspaces {
+		if strings.TrimSpace(w.Path) != "" && !isPluginInstallDir(w.Path) {
+			initList = append(initList, w)
+		}
+	}
+	explicitDefaultCwd := len(initList) > 0 || (strings.TrimSpace(opts.DefaultCwd) != "" && !isPluginInstallDir(opts.DefaultCwd))
 	defaultCwd := opts.DefaultCwd
+	if defaultCwd == "" && len(initList) > 0 {
+		defaultCwd = initList[0].Path
+	}
 	if defaultCwd == "" {
 		defaultCwd, _ = os.Getwd()
 	}
+	if strings.TrimSpace(opts.DefaultCwd) != "" && !isPluginInstallDir(opts.DefaultCwd) {
+		if w, err := workspace.FromPath(opts.DefaultCwd, "", workspace.AccessReadWrite, "flag"); err == nil {
+			initList = append(initList, w)
+		}
+	}
+	for _, er := range opts.ExtraRoots {
+		if strings.TrimSpace(er) == "" {
+			continue
+		}
+		if w, err := workspace.ParseSpec(er, "flag"); err == nil {
+			initList = append(initList, w)
+		}
+	}
+	var defaultWS *workspace.WorkspaceSet
+	if len(initList) > 0 {
+		defaultWS = workspace.NewSet(initList...)
+		if p := defaultWS.PrimaryPath(); p != "" {
+			defaultCwd = p
+		}
+	} else if defaultCwd != "" && !isPluginInstallDir(defaultCwd) {
+		if w, err := workspace.FromPath(defaultCwd, "", workspace.AccessReadWrite, "default"); err == nil {
+			defaultWS = workspace.NewSet(w)
+		}
+	}
+
 	dataDir := opts.DataDir
 	if dataDir == "" && opts.AntigravityMode {
 		if envDir := os.Getenv("PLUGIN_DATA"); envDir != "" {
@@ -123,7 +160,8 @@ func NewEngineWithOptions(opts EngineOptions) *Engine {
 		dataDir:               dataDir,
 		defaultCwd:            defaultCwd,
 		explicitDefaultCwd:    explicitDefaultCwd,
-		sessionWorkspaces:     map[string]string{},
+		defaultWorkspaces:     defaultWS,
+		sessionWorkspaces:     map[string]*workspace.WorkspaceSet{},
 		defaultMaxOutputBytes: opts.DefaultMaxOutputBytes,
 		strictWorkspace:       opts.StrictWorkspace,
 		extraRoots:            append([]string(nil), opts.ExtraRoots...),
@@ -160,8 +198,19 @@ func (e *Engine) nextExecRunID() string {
 }
 
 func (e *Engine) eventSessionForCwd(sid, cwd string) string {
+	return e.eventSessionForWorkspaces(sid, nil, cwd)
+}
+
+func (e *Engine) eventSessionForWorkspaces(sid string, wsSet *workspace.WorkspaceSet, cwd string) string {
 	if strings.TrimSpace(sid) != "" {
 		return sid
+	}
+	if wsSet != nil && wsSet.Len() > 0 {
+		key := wsSet.CacheKey()
+		if lbl := wsSet.SummaryLabel(); lbl != "" {
+			e.events.SetSessionLabel(key, lbl)
+		}
+		return key
 	}
 	clean := strings.TrimSpace(cwd)
 	if clean == "" {
@@ -246,6 +295,8 @@ type ExecInput struct {
 	Code           string            `json:"code"`
 	Payloads       map[string]string `json:"payloads,omitempty"`
 	Cwd            string            `json:"cwd,omitempty"`
+	Workspace      string            `json:"workspace,omitempty"`
+	Workspaces     workspace.Specs   `json:"workspaces,omitempty"`
 	Title          string            `json:"title,omitempty"`
 	TimeoutMs      int               `json:"timeoutMs,omitempty"`
 	TimeoutSec     int               `json:"timeoutSec,omitempty"`
@@ -257,12 +308,14 @@ func (e *Engine) isStrictMode() bool {
 }
 
 func (e *Engine) newPolicyForCwd(cwd string) *policy.Engine {
+	return e.newPolicyForWorkspaces(cwd, nil)
+}
+
+func (e *Engine) newPolicyForWorkspaces(cwd string, wsSet *workspace.WorkspaceSet) *policy.Engine {
 	pFiles := append([]string(nil), e.policyFiles...)
 	protected := append([]string(nil), e.mcpConfigPaths...)
 	if e.dataDir != "" {
 		dp := filepath.Join(e.dataDir, "policy.json")
-		// Protect the auto-loaded policy path even before it exists: otherwise the sandbox could CREATE it
-		// (e.g. when --data-dir lies inside the workspace) with allow rules that the next exec would load.
 		protected = append(protected, dp)
 		if fi, err := os.Stat(dp); err == nil && !fi.IsDir() {
 			already := false
@@ -277,8 +330,15 @@ func (e *Engine) newPolicyForCwd(cwd string) *policy.Engine {
 			}
 		}
 	}
+	extraRW := append([]string(nil), e.extraRoots...)
+	var roRoots []string
+	if wsSet != nil {
+		extraRW = append(extraRW, wsSet.ExtraReadWriteRoots()...)
+		roRoots = append(roRoots, wsSet.ReadOnlyRoots()...)
+	}
 	return policy.NewEngineWithOptions(cwd, policy.Options{
-		ExtraRoots:            e.extraRoots,
+		ExtraRoots:            extraRW,
+		ReadOnlyRoots:         roRoots,
 		StrictWorkspace:       e.strictWorkspace,
 		TrustWorkspaceMCP:     e.trustWorkspaceMCP,
 		PolicyFiles:           pFiles,
@@ -310,16 +370,33 @@ func (e *Engine) RunReadTool(ctx context.Context, req capabilities.DirectReadReq
 	start := time.Now()
 	sid := SessionIDFromContext(ctx)
 	runID := fmt.Sprintf("read_%d", e.runSeq.Add(1))
-	cwd, pol, err := e.resolveCwdAndPolicy(ctx, req.Cwd)
+	wsSet, cwd, pol, err := e.resolveWorkspacesAndPolicy(ctx, req.Cwd, req.Workspace, req.Workspaces)
 	if err != nil {
 		return nil, err
 	}
+	if wsSet != nil {
+		resolvedTarget, baseDir, _, rErr := wsSet.ResolvePath(cwd, req.Path, "")
+		if rErr == nil {
+			req.Path = resolvedTarget
+			if baseDir != "" {
+				cwd = baseDir
+			}
+		}
+	}
 	res, err := capabilities.ReadFileDirect(pol, cwd, req)
 	if e.events.Active() {
-		evSid := e.eventSessionForCwd(sid, cwd)
+		evSid := e.eventSessionForWorkspaces(sid, wsSet, cwd)
 		absTarget := req.Path
 		if !filepath.IsAbs(absTarget) {
 			absTarget = filepath.Join(cwd, absTarget)
+		}
+		wsName := ""
+		if wsSet != nil {
+			if m, ok := wsSet.MatchPath(absTarget); ok {
+				wsName = m.Name
+			} else {
+				wsName = wsSet.Primary
+			}
 		}
 		ev := events.Event{
 			Kind:       events.KindFileRead,
@@ -327,6 +404,7 @@ func (e *Engine) RunReadTool(ctx context.Context, req capabilities.DirectReadReq
 			RunID:      runID,
 			Tool:       "read",
 			Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+			Workspace:  wsName,
 			Path:       req.Path,
 			AbsPath:    filepath.ToSlash(filepath.Clean(absTarget)),
 			DurationMs: time.Since(start).Milliseconds(),
@@ -355,7 +433,7 @@ func (e *Engine) RunReadTool(ctx context.Context, req capabilities.DirectReadReq
 // RunTaskSpawn executes the standalone MCP `spawn` tool to run long commands or daemons.
 func (e *Engine) RunTaskSpawn(ctx context.Context, req tasks.StartRequest) (*tasks.StartResult, string, error) {
 	start := time.Now()
-	cwd, pol, err := e.resolveCwdAndPolicy(ctx, req.Cwd)
+	wsSet, cwd, pol, err := e.resolveWorkspacesAndPolicy(ctx, req.Cwd, req.Workspace, req.Workspaces)
 	if err != nil {
 		return nil, "", err
 	}
@@ -366,11 +444,17 @@ func (e *Engine) RunTaskSpawn(ctx context.Context, req tasks.StartRequest) (*tas
 	res, err := e.ensureTaskManager().Start(ctx, pol, req)
 	if err != nil {
 		if e.events.Active() {
+			wsName := ""
+			if wsSet != nil {
+				wsName = wsSet.Primary
+			}
 			e.events.Emit(events.Event{
 				Kind:       events.KindTask,
 				SessionID:  req.SessionID,
 				RunID:      fmt.Sprintf("spawn_%d", e.runSeq.Add(1)),
 				Tool:       "spawn",
+				Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+				Workspace:  wsName,
 				Title:      req.Command,
 				Status:     "error",
 				DurationMs: time.Since(start).Milliseconds(),
@@ -380,7 +464,6 @@ func (e *Engine) RunTaskSpawn(ctx context.Context, req tasks.StartRequest) (*tas
 		return nil, "", err
 	}
 	formatted := tasks.FormatStartResult(res)
-	// Lifecycle + live streaming chunks are emitted directly by tasks.Manager via e.events.
 	return res, formatted, nil
 }
 
@@ -422,10 +505,27 @@ func (e *Engine) SetClientWorkspace(ws string) {
 	e.SetSessionClientWorkspace("", ws)
 }
 
-// SetSessionClientWorkspace records a workspace root reported by a specific MCP session during `initialize`.
+// SetSessionClientWorkspace records a single workspace root reported by a specific MCP session.
 func (e *Engine) SetSessionClientWorkspace(sessionID, ws string) {
 	ws = strings.TrimSpace(ws)
 	if ws == "" {
+		return
+	}
+	w, err := workspace.FromPath(ws, "", workspace.AccessReadWrite, "init")
+	if err != nil {
+		return
+	}
+	e.SetSessionWorkspaces(sessionID, w)
+}
+
+// SetSessionWorkspaces records the ordered workspace roots reported by an MCP session
+// (via `initialize.workspaceFolders` or `roots/list` / `notifications/roots/list_changed`).
+func (e *Engine) SetSessionWorkspaces(sessionID string, items ...workspace.Workspace) {
+	if len(items) == 0 {
+		return
+	}
+	set := workspace.NewSet(items...)
+	if set.Len() == 0 {
 		return
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -441,12 +541,64 @@ func (e *Engine) SetSessionClientWorkspace(sessionID, ws string) {
 			}
 		}
 	}
-	e.sessionWorkspaces[sid] = ws
+	e.sessionWorkspaces[sid] = set
+}
+
+// SessionWorkspaces returns a copy of the session-reported WorkspaceSet, or nil if unset.
+func (e *Engine) SessionWorkspaces(sessionID string) *workspace.WorkspaceSet {
+	return e.sessionClientWorkspaceSet(sessionID)
+}
+
+// DefaultWorkspaces returns a copy of the server-configured WorkspaceSet, or nil if unset.
+func (e *Engine) DefaultWorkspaces() *workspace.WorkspaceSet {
+	if e == nil || e.defaultWorkspaces == nil {
+		return nil
+	}
+	return e.defaultWorkspaces.Clone()
+}
+
+// EffectiveWorkspaces returns the effective WorkspaceSet for sessionID (server defaults + session roots).
+func (e *Engine) EffectiveWorkspaces(sessionID string) *workspace.WorkspaceSet {
+	if e == nil {
+		return nil
+	}
+	if e.isStrictMode() {
+		if e.defaultWorkspaces != nil {
+			return e.defaultWorkspaces.Clone()
+		}
+		if sw := e.sessionClientWorkspaceSet(sessionID); sw != nil && sw.Len() > 0 {
+			return sw
+		}
+		return nil
+	}
+	var items []workspace.Workspace
+	appendSet := func(set *workspace.WorkspaceSet) {
+		if set == nil {
+			return
+		}
+		items = append(items, set.Workspaces...)
+	}
+	if e.explicitDefaultCwd && e.defaultWorkspaces != nil {
+		appendSet(e.defaultWorkspaces)
+	}
+	if sw := e.sessionClientWorkspaceSet(sessionID); sw != nil {
+		appendSet(sw)
+	}
+	if !e.explicitDefaultCwd && len(items) == 0 && e.defaultWorkspaces != nil {
+		appendSet(e.defaultWorkspaces)
+	}
+	if len(items) == 0 && e.antigravityMode {
+		appendSet(e.readWorkspaceHintSet())
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return workspace.NewSet(items...)
 }
 
 // RunMCPExec executes a PTC TypeScript program and returns an inline-safe (`<= 9,600 B` UTF-8 by default) formatted response.
 func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isError bool) {
-	cwd, pol, cwdErr := e.resolveCwdAndPolicy(ctx, in.Cwd)
+	wsSet, cwd, pol, cwdErr := e.resolveWorkspacesAndPolicy(ctx, in.Cwd, in.Workspace, in.Workspaces)
 	if cwdErr != nil {
 		msg := "[ptc workspace error]\n" + cwdErr.Error()
 		e.auditor.Record(audit.Entry{
@@ -459,7 +611,7 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 		return msg, true
 	}
 
-	store, bridge, releaseWorkspace := e.workspaceResources(cwd, pol)
+	store, bridge, releaseWorkspace := e.workspaceResourcesForSet(wsSet, cwd, pol)
 	defer releaseWorkspace()
 	defer store.Flush() // state writes (state.set, auto-spills) hit disk once per exec
 
@@ -468,8 +620,16 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 		title = "vm_exec"
 	}
 	sid := SessionIDFromContext(ctx)
-	evSid := e.eventSessionForCwd(sid, cwd)
+	evSid := e.eventSessionForWorkspaces(sid, wsSet, cwd)
 	runID := e.nextExecRunID()
+	var wsPrimary string
+	var wsNames []string
+	if wsSet != nil {
+		wsPrimary = wsSet.Primary
+		if wsSet.IsMulti() {
+			wsNames = wsSet.Names()
+		}
+	}
 	if e.events.Active() {
 		codePrev, codeTrunc := events.CapPreview(in.Code, events.DefaultCodePreview)
 		e.events.Emit(events.Event{
@@ -478,6 +638,8 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 			RunID:      runID,
 			Tool:       "exec",
 			Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+			Workspace:  wsPrimary,
+			Workspaces: wsNames,
 			Title:      title,
 			Status:     "running",
 			Detail:     codePrev,
@@ -509,11 +671,12 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 	})
 
 	req := sandbox.ExecRequest{
-		Title:    title,
-		Code:     in.Code,
-		Payloads: in.Payloads,
-		Cwd:      cwd,
-		Timeout:  timeout,
+		Title:      title,
+		Code:       in.Code,
+		Payloads:   in.Payloads,
+		Cwd:        cwd,
+		Workspaces: wsSet,
+		Timeout:    timeout,
 		OnOpStart: func(capability, target string, seq int) {
 			cur := capability
 			if target != "" {
@@ -559,6 +722,8 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 			e.auditor.Record(audit.Entry{
 				ID:            runID,
 				Cwd:           cwd,
+				Workspace:     wsPrimary,
+				Workspaces:    wsNames,
 				Title:         title,
 				Status:        statusTag,
 				ErrorCategory: audit.ClassifyError(ee.Phase, ee.Message, ee.Traces),
@@ -580,6 +745,9 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 					SessionID:  evSid,
 					RunID:      runID,
 					Tool:       "exec",
+					Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+					Workspace:  wsPrimary,
+					Workspaces: wsNames,
 					Title:      title,
 					Status:     statusTag,
 					DurationMs: ee.DurationMs,
@@ -605,6 +773,8 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 		e.auditor.Record(audit.Entry{
 			ID:            runID,
 			Cwd:           cwd,
+			Workspace:     wsPrimary,
+			Workspaces:    wsNames,
 			Title:         title,
 			Status:        "runtime_error",
 			ErrorCategory: audit.ClassifyError("runtime", execErr.Error(), nil),
@@ -620,6 +790,9 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 				SessionID:  evSid,
 				RunID:      runID,
 				Tool:       "exec",
+				Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+				Workspace:  wsPrimary,
+				Workspaces: wsNames,
 				Title:      title,
 				Status:     "runtime_error",
 				Error:      execErr.Error(),
@@ -652,6 +825,8 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 	e.auditor.Record(audit.Entry{
 		ID:            runID,
 		Cwd:           cwd,
+		Workspace:     wsPrimary,
+		Workspaces:    wsNames,
 		Title:         title,
 		Status:        statusTag,
 		ErrorCategory: errCat,
@@ -675,6 +850,9 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 			SessionID:  evSid,
 			RunID:      runID,
 			Tool:       "exec",
+			Cwd:        filepath.ToSlash(filepath.Clean(cwd)),
+			Workspace:  wsPrimary,
+			Workspaces: wsNames,
 			Title:      title,
 			Status:     statusTag,
 			DurationMs: res.DurationMs,
@@ -729,117 +907,228 @@ func tracesToOpItems(traces []sandbox.OpTrace) []events.OpItem {
 
 const maxCachedWorkspaces = 32
 
-func (e *Engine) sessionClientWorkspace(sessionID string) string {
+func (e *Engine) sessionClientWorkspaceSet(sessionID string) *workspace.WorkspaceSet {
 	sid := strings.TrimSpace(sessionID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if ws := e.sessionWorkspaces[sid]; ws != "" {
-		return ws
+	if ws := e.sessionWorkspaces[sid]; ws != nil {
+		return ws.Clone()
+	}
+	return nil
+}
+
+func (e *Engine) sessionClientWorkspace(sessionID string) string {
+	if ws := e.sessionClientWorkspaceSet(sessionID); ws != nil {
+		return ws.PrimaryPath()
 	}
 	return ""
 }
 
-func (e *Engine) resolveAnchoredServerRoot(sessionID string) (string, error) {
+func (e *Engine) resolveAnchoredServerSet(sessionID string) (*workspace.WorkspaceSet, error) {
+	if e.defaultWorkspaces != nil && e.defaultWorkspaces.Len() > 0 {
+		return e.defaultWorkspaces.Clone(), nil
+	}
 	if e.defaultCwd != "" && !isPluginInstallDir(e.defaultCwd) {
-		if abs, err := filepath.Abs(e.defaultCwd); err == nil {
-			return abs, nil
+		if w, err := workspace.FromPath(e.defaultCwd, "", workspace.AccessReadWrite, "default"); err == nil {
+			return workspace.NewSet(w), nil
 		}
-		return e.defaultCwd, nil
 	}
 	if e.antigravityMode {
-		if hinted := e.readWorkspaceHint(); hinted != "" {
-			if abs, err := filepath.Abs(hinted); err == nil {
-				return abs, nil
-			}
+		if hinted := e.readWorkspaceHintSet(); hinted != nil && hinted.Len() > 0 {
 			return hinted, nil
 		}
 	}
-	if ws := e.sessionClientWorkspace(sessionID); ws != "" {
-		if abs, err := filepath.Abs(ws); err == nil {
-			return abs, nil
-		}
+	if ws := e.sessionClientWorkspaceSet(sessionID); ws != nil && ws.Len() > 0 {
 		return ws, nil
 	}
-	return "", errors.New("WorkspaceError: --strict-root is enabled, workspace root could not be anchored; start server with --cwd <dir>")
+	return nil, errors.New("WorkspaceError: --strict-root is enabled, workspace root could not be anchored; start server with --workspace <dir> or --cwd <dir>")
 }
 
 func (e *Engine) resolveCwdAndPolicy(ctx context.Context, explicitCwd string) (string, *policy.Engine, error) {
+	_, cwd, pol, err := e.resolveWorkspacesAndPolicy(ctx, explicitCwd, "", nil)
+	return cwd, pol, err
+}
+
+func (e *Engine) resolveWorkspacesAndPolicy(ctx context.Context, explicitCwd, explicitWorkspace string, explicitWorkspaces []string) (*workspace.WorkspaceSet, string, *policy.Engine, error) {
 	sid := SessionIDFromContext(ctx)
 	if e.isStrictMode() {
-		baseRoot, err := e.resolveAnchoredServerRoot(sid)
+		baseSet, err := e.resolveAnchoredServerSet(sid)
 		if err != nil {
-			return "", nil, err
+			return nil, "", nil, err
 		}
-		pol := e.newPolicyForCwd(baseRoot)
+		baseRoot := baseSet.PrimaryPath()
+		pol := e.newPolicyForWorkspaces(baseRoot, baseSet)
+
+		for _, rawSpec := range explicitWorkspaces {
+			spec := strings.TrimSpace(rawSpec)
+			if spec == "" {
+				continue
+			}
+			if _, ok := baseSet.ByName(spec); ok {
+				continue
+			}
+			w, pErr := workspace.ParseSpec(spec, "call")
+			if pErr != nil {
+				return nil, "", nil, pErr
+			}
+			if _, cErr := pol.ResolveAndCheckStrictCwd(baseRoot, w.Path); cErr != nil {
+				return nil, "", nil, cErr
+			}
+		}
+
+		activeSet := baseSet.Clone()
 		target := baseRoot
-		if c := strings.TrimSpace(explicitCwd); c != "" {
-			if filepath.IsAbs(c) {
+		if wsName := strings.TrimSpace(explicitWorkspace); wsName != "" {
+			ws, ok := activeSet.ByName(wsName)
+			if !ok {
+				return nil, "", nil, fmt.Errorf("WorkspaceError: unknown workspace %q; available: %s", wsName, strings.Join(activeSet.Names(), ", "))
+			}
+			activeSet.Primary = ws.Name
+			target = ws.Path
+			if c := strings.TrimSpace(explicitCwd); c != "" {
+				if filepath.IsAbs(c) {
+					target = c
+				} else {
+					target = filepath.Join(ws.Path, c)
+				}
+			}
+		} else if c := strings.TrimSpace(explicitCwd); c != "" {
+			if ws, ok := activeSet.ByName(c); ok {
+				activeSet.Primary = ws.Name
+				target = ws.Path
+			} else if expanded, ws, ok := activeSet.ExpandAliasPath(baseRoot, c); ok {
+				activeSet.Primary = ws.Name
+				target = expanded
+			} else if filepath.IsAbs(c) {
 				target = c
 			} else {
 				target = filepath.Join(baseRoot, c)
 			}
 		} else if !e.explicitDefaultCwd {
-			if clientWs := e.sessionClientWorkspace(sessionIDFromCtx(sid)); clientWs != "" {
+			if clientWs := e.sessionClientWorkspace(sid); clientWs != "" {
 				if checked, cErr := pol.ResolveAndCheckStrictCwd(baseRoot, clientWs); cErr == nil {
 					target = checked
 				}
 			}
 		}
+
 		checkedCwd, pErr := pol.ResolveAndCheckStrictCwd(baseRoot, target)
 		if pErr != nil {
-			return "", nil, pErr
+			return nil, "", nil, pErr
 		}
-		return checkedCwd, pol, nil
+		if matched, ok := activeSet.MatchPath(checkedCwd); ok {
+			activeSet.Primary = matched.Name
+		}
+		return activeSet, checkedCwd, pol, nil
 	}
 
-	cwd, err := e.resolveEffectiveCwdForSession(sid, explicitCwd)
-	if err != nil {
-		return "", nil, err
+	var items []workspace.Workspace
+	appendSet := func(set *workspace.WorkspaceSet) {
+		if set == nil {
+			return
+		}
+		items = append(items, set.Workspaces...)
 	}
-	return cwd, e.newPolicyForCwd(cwd), nil
+
+	if e.explicitDefaultCwd && e.defaultWorkspaces != nil {
+		appendSet(e.defaultWorkspaces)
+	}
+	if clientSet := e.sessionClientWorkspaceSet(sid); clientSet != nil {
+		appendSet(clientSet)
+	}
+	if !e.explicitDefaultCwd && len(items) == 0 && e.defaultWorkspaces != nil {
+		appendSet(e.defaultWorkspaces)
+	}
+	if len(items) == 0 && e.antigravityMode {
+		appendSet(e.readWorkspaceHintSet())
+	}
+
+	for _, rawSpec := range explicitWorkspaces {
+		spec := strings.TrimSpace(rawSpec)
+		if spec == "" {
+			continue
+		}
+		w, pErr := workspace.ParseSpec(spec, "call")
+		if pErr != nil {
+			return nil, "", nil, pErr
+		}
+		items = append(items, w)
+	}
+
+	activeSet := workspace.NewSet(items...)
+	var resolvedCwd string
+
+	if wsName := strings.TrimSpace(explicitWorkspace); wsName != "" {
+		ws, ok := activeSet.ByName(wsName)
+		if !ok {
+			return nil, "", nil, fmt.Errorf("WorkspaceError: unknown workspace %q; available: %s", wsName, strings.Join(activeSet.Names(), ", "))
+		}
+		activeSet.Primary = ws.Name
+		resolvedCwd = ws.Path
+		if c := strings.TrimSpace(explicitCwd); c != "" {
+			if filepath.IsAbs(c) {
+				resolvedCwd = filepath.Clean(c)
+			} else {
+				resolvedCwd = filepath.Clean(filepath.Join(ws.Path, c))
+			}
+		}
+	} else if c := strings.TrimSpace(explicitCwd); c != "" {
+		if ws, ok := activeSet.ByName(c); ok && !strings.ContainsAny(c, `/\`) {
+			activeSet.Primary = ws.Name
+			resolvedCwd = ws.Path
+		} else if expanded, ws, ok := activeSet.ExpandAliasPath(activeSet.PrimaryPath(), c); ok {
+			activeSet.Primary = ws.Name
+			resolvedCwd = filepath.Clean(expanded)
+		} else {
+			abs, aErr := filepath.Abs(c)
+			if aErr == nil {
+				resolvedCwd = filepath.Clean(abs)
+			} else {
+				resolvedCwd = c
+			}
+			if matched, ok := activeSet.MatchPath(resolvedCwd); ok {
+				activeSet.Primary = matched.Name
+			} else if w, wErr := workspace.FromPath(resolvedCwd, "", workspace.AccessReadWrite, "call"); wErr == nil {
+				combined := make([]workspace.Workspace, 0, len(activeSet.Workspaces)+1)
+				combined = append(combined, w)
+				combined = append(combined, activeSet.Workspaces...)
+				activeSet = workspace.NewSet(combined...)
+				resolvedCwd = activeSet.PrimaryPath()
+			}
+		}
+	} else if activeSet.Len() > 0 {
+		resolvedCwd = activeSet.PrimaryPath()
+	}
+
+	if resolvedCwd == "" {
+		if e.antigravityMode {
+			return nil, "", nil, errors.New("WorkspaceError: 'cwd' parameter was omitted and MCP process working directory is the plugin folder (~/.gemini/config/plugins/agy-ptc). Pass your active workspace path in 'cwd' (e.g. cwd: 'F:/Project/...') so relative paths resolve against your project.")
+		}
+		return nil, "", nil, errors.New("WorkspaceError: could not resolve workspace directory; start server with --workspace <dir> / --cwd <dir> or pass 'cwd' in tool arguments")
+	}
+
+	if activeSet.Len() == 0 {
+		if w, wErr := workspace.FromPath(resolvedCwd, "", workspace.AccessReadWrite, "call"); wErr == nil {
+			activeSet = workspace.NewSet(w)
+		}
+	}
+
+	return activeSet, resolvedCwd, e.newPolicyForWorkspaces(resolvedCwd, activeSet), nil
 }
-
-func sessionIDFromCtx(sid string) string { return sid }
 
 func (e *Engine) resolveEffectiveCwd(explicitCwd string) (string, error) {
-	return e.resolveEffectiveCwdForSession("", explicitCwd)
-}
-
-func (e *Engine) resolveEffectiveCwdForSession(sessionID, explicitCwd string) (string, error) {
-	if c := strings.TrimSpace(explicitCwd); c != "" {
-		if abs, err := filepath.Abs(c); err == nil {
-			return abs, nil
-		}
-		return c, nil
-	}
-	if e.explicitDefaultCwd {
-		if abs, err := filepath.Abs(e.defaultCwd); err == nil {
-			return abs, nil
-		}
-		return e.defaultCwd, nil
-	}
-	if clientWs := e.sessionClientWorkspace(sessionID); clientWs != "" {
-		if abs, err := filepath.Abs(clientWs); err == nil {
-			return abs, nil
-		}
-		return clientWs, nil
-	}
-	if e.defaultCwd != "" && !isPluginInstallDir(e.defaultCwd) {
-		if abs, err := filepath.Abs(e.defaultCwd); err == nil {
-			return abs, nil
-		}
-		return e.defaultCwd, nil
-	}
-	if e.antigravityMode {
-		if hinted := e.readWorkspaceHint(); hinted != "" {
-			return hinted, nil
-		}
-		return "", errors.New("WorkspaceError: 'cwd' parameter was omitted and MCP process working directory is the plugin folder (~/.gemini/config/plugins/agy-ptc). Pass your active workspace path in 'cwd' (e.g. cwd: 'F:/Project/...') so relative paths resolve against your project.")
-	}
-	return "", errors.New("WorkspaceError: could not resolve workspace directory; start server with --cwd <dir> or pass 'cwd' in tool arguments")
+	_, cwd, _, err := e.resolveWorkspacesAndPolicy(context.Background(), explicitCwd, "", nil)
+	return cwd, err
 }
 
 func (e *Engine) readWorkspaceHint() string {
+	if set := e.readWorkspaceHintSet(); set != nil {
+		return set.PrimaryPath()
+	}
+	return ""
+}
+
+func (e *Engine) readWorkspaceHintSet() *workspace.WorkspaceSet {
 	var dirs []string
 	if e.dataDir != "" {
 		dirs = append(dirs, e.dataDir)
@@ -856,15 +1145,32 @@ func (e *Engine) readWorkspaceHint() string {
 			continue
 		}
 		var parsed struct {
-			Cwd string `json:"cwd"`
+			Cwd        string          `json:"cwd"`
+			Workspaces workspace.Specs `json:"workspaces"`
 		}
-		if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Cwd) != "" {
-			if fi, stErr := os.Stat(parsed.Cwd); stErr == nil && fi.IsDir() && !isPluginInstallDir(parsed.Cwd) {
-				return parsed.Cwd
+		if json.Unmarshal(raw, &parsed) != nil {
+			continue
+		}
+		var items []workspace.Workspace
+		if c := strings.TrimSpace(parsed.Cwd); c != "" {
+			if fi, stErr := os.Stat(c); stErr == nil && fi.IsDir() && !isPluginInstallDir(c) {
+				if w, wErr := workspace.FromPath(c, "", workspace.AccessReadWrite, "hint"); wErr == nil {
+					items = append(items, w)
+				}
 			}
 		}
+		for _, spec := range parsed.Workspaces {
+			if w, wErr := workspace.ParseSpec(spec, "hint"); wErr == nil {
+				if fi, stErr := os.Stat(w.Path); stErr == nil && fi.IsDir() && !isPluginInstallDir(w.Path) {
+					items = append(items, w)
+				}
+			}
+		}
+		if len(items) > 0 {
+			return workspace.NewSet(items...)
+		}
 	}
-	return ""
+	return nil
 }
 
 func isPluginInstallDir(p string) bool {
@@ -935,15 +1241,24 @@ func closeEvictedWorkspaces(list []evictedWorkspace) {
 	}
 }
 
-// workspaceResources returns the cached state store and MCP bridge for cwd plus a release func that must be
-// called when the exec using them finishes.
+// workspaceResources returns the cached state store and MCP bridge for wsSet/cwd plus a release func that must be
+// called when the exec using them finishes. Multi-workspace sets share one StateStore and MCPBridge across primary switches.
 func (e *Engine) workspaceResources(cwd string, pol *policy.Engine) (*capabilities.StateStore, *capabilities.MCPBridge, func()) {
+	return e.workspaceResourcesForSet(nil, cwd, pol)
+}
+
+func (e *Engine) workspaceResourcesForSet(wsSet *workspace.WorkspaceSet, cwd string, pol *policy.Engine) (*capabilities.StateStore, *capabilities.MCPBridge, func()) {
 	key := workspaceCacheKey(cwd)
+	var wsDirs []string
+	if wsSet != nil && wsSet.Len() > 0 {
+		key = wsSet.CacheKey()
+		wsDirs = wsSet.Paths()
+	}
 
 	e.mu.Lock()
 	st, ok := e.stores[key]
 	if !ok {
-		st = capabilities.NewStateStore(e.dataDir, cwd)
+		st = capabilities.NewStateStoreForKey(e.dataDir, key)
 		e.stores[key] = st
 	}
 	br, ok := e.bridges[key]
@@ -954,6 +1269,7 @@ func (e *Engine) workspaceResources(cwd string, pol *policy.Engine) (*capabiliti
 		}
 		br = capabilities.NewMCPBridgeWithOptions(pol, cwd, capabilities.MCPBridgeOptions{
 			ConfigPaths:             e.mcpConfigPaths,
+			WorkspaceDirs:           wsDirs,
 			IncludeAntigravityPaths: e.antigravityMode,
 			SelfName:                selfName,
 		})

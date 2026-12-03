@@ -123,7 +123,19 @@ MCPLEX_TOKEN="<你的 --token>" node check.mjs https://mcp.example.com
 | `git` | 只读 `status`、`diff`、`log`、`show`、`blame`、`query` |
 | `sh` | 策略受控的 `exec`、`run`（无 shell 引号问题）、`checks`（并发校验池，返回 `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`） |
 | `tasks` | 沙箱内后台任务与常驻进程联动：`spawn`、`list`、`status`、`logs`、`wait`（支持 `expect` 正则）、`input`、`kill`、`killAll` |
+| `workspaces` | 多工作区注册表：`primary`、`paths`、`list()`、`get(name)`、`path(name, ...rel)`；全能力支持 `{ workspace }` / `{ workspaces: [...] \| "all" }` 与 `@alias/rel` 寻址（支持 `:ro` 只读挂载） |
 | `state` | 同步 `get`/`set`/`delete`/`keys`/`clear` 及键绑定分页 `page(key, n, size?)` |
 | `tools` & `mcp` | 内置能力目录 + 下游 MCP 服务器主动 `tools/list` 发现与 stdio/HTTP 代理调用（`mcp.<server>.<tool>(args)`） |
+
+### 多工作区支持（`--workspace` / `-w` 与 MCP `roots`）
+
+单会话可同时挂载多个代码仓或只读参考目录（首个为主工作区，完全向后兼容 `--cwd`）：
+
+```bash
+mcplex serve -w app=/path/to/app -w core=/path/to/core -w docs=/path/to/docs:ro --strict-root
+```
+
+- **MCP `roots` 联动**：自动解析 `initialize.workspaceFolders`，在 stdio 下支持双向 `roots/list` 查询及 `notifications/roots/list_changed` 热更新。
+- **安全默认值**：`search.rg` / `search.glob` 默认仅搜索主工作区，按需传 `{ workspace }`、`{ workspaces: [...] | "all" }` 或 `@alias/rel` 跨仓；`:ro` 只读工作区所有写操作一律拒绝并返回 `Denied`。
 
 随时运行 `mcplex skill` 查看完整内置 Skill 文档。

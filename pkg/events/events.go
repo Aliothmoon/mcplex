@@ -68,6 +68,8 @@ type Event struct {
 	Tool         string       `json:"tool"`
 	Title        string       `json:"title,omitempty"`
 	Cwd          string       `json:"cwd,omitempty"`
+	Workspace    string       `json:"workspace,omitempty"`
+	Workspaces   []string     `json:"workspaces,omitempty"`
 	Path         string       `json:"path,omitempty"`
 	AbsPath      string       `json:"absPath,omitempty"`
 	OldPath      string       `json:"oldPath,omitempty"`

@@ -31,6 +31,8 @@ type Entry struct {
 	ID            string            `json:"id"`
 	Timestamp     string            `json:"timestamp"`
 	Cwd           string            `json:"cwd"`
+	Workspace     string            `json:"workspace,omitempty"`
+	Workspaces    []string          `json:"workspaces,omitempty"`
 	Title         string            `json:"title"`
 	Status        string            `json:"status"` // "ok" | "partial_op_error" | "compile_error" | "runtime_error" | "timeout"
 	ErrorCategory string            `json:"errorCategory,omitempty"`

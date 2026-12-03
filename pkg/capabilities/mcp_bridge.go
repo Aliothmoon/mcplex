@@ -56,6 +56,7 @@ type mcpConfigFile struct {
 type MCPBridgeOptions struct {
 	ConfigPaths             []string // explicit mcpServers JSON config files (--mcp-config)
 	CacheDirs               []string // optional pre-cached schema directories
+	WorkspaceDirs           []string // optional additional trusted workspace roots for .agents/mcp_config.json
 	IncludeAntigravityPaths bool     // read ~/.gemini/config/mcp_config.json and ~/.gemini/antigravity*/mcp
 	SelfName                string
 }
@@ -69,6 +70,7 @@ type stdioSlot struct {
 type MCPBridge struct {
 	Policy                  *policy.Engine
 	WorkspaceDir            string
+	WorkspaceDirs           []string
 	SelfName                string // e.g. "mcplex" or "agy-ptc", excluded to prevent recursion
 	ConfigPaths             []string
 	CacheDirs               []string
@@ -102,6 +104,7 @@ func NewMCPBridgeWithOptions(pol *policy.Engine, workspaceDir string, opts MCPBr
 	b := &MCPBridge{
 		Policy:                  pol,
 		WorkspaceDir:            workspaceDir,
+		WorkspaceDirs:           append([]string(nil), opts.WorkspaceDirs...),
 		SelfName:                self,
 		ConfigPaths:             append([]string(nil), opts.ConfigPaths...),
 		CacheDirs:               append([]string(nil), opts.CacheDirs...),
@@ -692,9 +695,26 @@ func (m *MCPBridge) loadConfiguredServers(cwd string) map[string]externalServerC
 	}
 	// Workspace-level config lives inside the (possibly cloned, untrusted) repository and can declare arbitrary
 	// `command`s, so it is only honored after an explicit opt-in (see policy.Engine.TrustWorkspaceMCP).
-	if ws := m.workspaceDirFor(cwd); ws != "" {
-		if pol := m.currentPolicy(); pol != nil && pol.TrustWorkspaceMCP() {
-			sources = append(sources, configSource{path: filepath.Join(ws, ".agents", "mcp_config.json")})
+	if pol := m.currentPolicy(); pol != nil && pol.TrustWorkspaceMCP() {
+		seenWS := map[string]bool{}
+		// Load secondary workspaces first so primary workspace overrides on server name collision.
+		for i := len(m.WorkspaceDirs) - 1; i >= 0; i-- {
+			d := strings.TrimSpace(m.WorkspaceDirs[i])
+			if d == "" {
+				continue
+			}
+			k := strings.ToLower(filepath.ToSlash(filepath.Clean(d)))
+			if !seenWS[k] {
+				seenWS[k] = true
+				sources = append(sources, configSource{path: filepath.Join(d, ".agents", "mcp_config.json")})
+			}
+		}
+		if ws := m.workspaceDirFor(cwd); ws != "" {
+			k := strings.ToLower(filepath.ToSlash(filepath.Clean(ws)))
+			if !seenWS[k] {
+				seenWS[k] = true
+				sources = append(sources, configSource{path: filepath.Join(ws, ".agents", "mcp_config.json")})
+			}
 		}
 	}
 	for _, src := range sources {
@@ -1516,6 +1536,8 @@ func builtinDescriptors() []ToolDescriptor {
 		{Ref: "state.get", Provider: "state", Name: "get", Description: "Read a value persisted across PTC turns in this workspace session"},
 		{Ref: "state.set", Provider: "state", Name: "set", Description: "Persist a JSON value across PTC turns in this workspace session"},
 		{Ref: "state.page", Provider: "state", Name: "page", Description: "Read a line-aligned page of a spilled or stored value (state.page(key, n, size?) or state.page(n))"},
+		{Ref: "workspaces.list", Provider: "workspaces", Name: "list", Description: "List mounted workspaces with { name, path, mode, primary } metadata"},
+		{Ref: "workspaces.path", Provider: "workspaces", Name: "path", Description: "Join a workspace alias with relative path segments into an absolute path"},
 	}
 }
 

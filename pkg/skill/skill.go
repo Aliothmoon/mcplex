@@ -210,6 +210,24 @@ Example (start dev server and wait for ready):
 - ` + "`Timeout`" + ` / ` + "`CmdFailed`" + `: shell command exceeded deadline or exited non-zero — move ` + "`>15s`" + ` commands to ` + "`spawn` + `task`" + ``,
 	},
 	{
+		ID:      "workspaces",
+		Title:   "Multi-Workspace Addressing & Read-Only Mounts",
+		Summary: "workspaces global, { workspace } / { workspaces: [...] | 'all' }, @alias/rel paths, and :ro mounts",
+		Aliases: []string{"workspace", "ws", "multi-workspace", "roots", "alias", "readonly", "ro"},
+		Body: `### Inspecting Mounted Workspaces (` + "`workspaces`" + ` global)
+- ` + "`workspaces.primary`" + ` — primary workspace alias name (matches ` + "`process.cwd()`" + `)
+- ` + "`workspaces.paths`" + ` — map of ` + "`{ [alias]: absPath }`" + `
+- ` + "`workspaces.list()`" + ` — ` + "`Array<{ name, path, mode: \"rw\" | \"ro\", primary: boolean }>`" + `
+- ` + "`workspaces.get(name)`" + ` — single workspace descriptor or ` + "`undefined`" + `
+- ` + "`workspaces.path(name, ...rel)`" + ` — join workspace root with relative segments
+
+### Cross-Workspace Options & Syntax
+- **Recommended**: pass ` + "`{ workspace: \"alias\" }`" + ` on ` + "`fs.*`" + `, ` + "`ast.*`" + `, ` + "`edit.*`" + `, ` + "`tx.*`" + `, ` + "`sh.*`" + `, ` + "`git.*`" + `, ` + "`tasks.spawn`" + `, or ` + "`{ workspaces: [\"a\", \"b\"] | \"all\" }`" + ` on ` + "`search.rg`" + ` / ` + "`search.glob`" + `.
+- **Shorthand**: ` + "`@alias/rel/path`" + ` expands to the named workspace root (skipped if ` + "`<primary>/@alias`" + ` exists on disk).
+- **Default blast radius**: ` + "`search.rg`" + ` and ` + "`search.glob`" + ` without ` + "`workspace`" + `/` + "`workspaces`" + ` search **primary only**.
+- **Read-only (` + "`:ro`" + `)**: writes (` + "`fs.write`" + `, ` + "`edit.apply`" + `, ` + "`tx.*`" + `, ` + "`fs.rm`" + `, ` + "`fs.rename`" + `) inside ` + "`:ro`" + ` workspaces are rejected with ` + "`Denied`" + `.`,
+	},
+	{
 		ID:      "patterns",
 		Title:   "Common One-Turn Recipes",
 		Summary: "Parallel research, AST-scoped refactor + verify, and background daemon startup",

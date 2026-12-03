@@ -65,8 +65,12 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 				return nil, err
 			}
 			workDir := env.Cwd
-			if subCwd := firstString(opts, "cwd"); subCwd != "" {
-				resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, subCwd)
+			if subCwd := firstString(opts, "cwd"); subCwd != "" || firstString(opts, "workspace", "ws") != "" {
+				rawDir, dErr := resolveDirInEnv(env, subCwd, opts)
+				if dErr != nil {
+					return nil, dErr
+				}
+				resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, rawDir)
 				if rErr != nil {
 					return nil, rErr
 				}
@@ -99,8 +103,12 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 				return nil, err
 			}
 			workDir := env.Cwd
-			if subCwd := firstString(opts, "cwd"); subCwd != "" {
-				resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, subCwd)
+			if subCwd := firstString(opts, "cwd"); subCwd != "" || firstString(opts, "workspace", "ws") != "" {
+				rawDir, dErr := resolveDirInEnv(env, subCwd, opts)
+				if dErr != nil {
+					return nil, dErr
+				}
+				resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, rawDir)
 				if rErr != nil {
 					return nil, rErr
 				}
@@ -111,7 +119,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 		"checks": func(ctx context.Context, args []any) (any, error) {
 			warnChecksTimeoutUnit(env, "sh.checks", args)
 			extendDeadlineForChecks(env, "sh.checks", args)
-			res, err := b.RunChecksBatch(ctx, env.Cwd, args)
+			res, err := b.RunChecksBatchInEnv(ctx, env, args)
 			if err == nil {
 				warnTruncatedChecks(env, "sh.checks", res)
 				emitChecksResult(b.Events, b.SessionID, b.RunID, env.Cwd, res)
@@ -130,14 +138,14 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 
 	gitAsync := map[string]sandbox.AsyncHostFunc{
 		"status": func(ctx context.Context, args []any) (any, error) {
-			repoDir, _, err := b.resolveGitDirAndTail(env.Cwd, args)
+			repoDir, _, err := b.resolveGitDirAndTailInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
 			return runGitStructuredStatus(ctx, repoDir)
 		},
 		"diff": func(ctx context.Context, args []any) (any, error) {
-			repoDir, extra, err := b.resolveGitDirAndTail(env.Cwd, args)
+			repoDir, extra, err := b.resolveGitDirAndTailInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -149,7 +157,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			return gitText(env, "git.diff", out, dropped, err)
 		},
 		"log": func(ctx context.Context, args []any) (any, error) {
-			repoDir, extra, err := b.resolveGitDirAndTail(env.Cwd, args)
+			repoDir, extra, err := b.resolveGitDirAndTailInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -167,7 +175,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			return gitText(env, "git.log", out, dropped, err)
 		},
 		"show": func(ctx context.Context, args []any) (any, error) {
-			repoDir, extra, err := b.resolveGitDirAndTail(env.Cwd, args)
+			repoDir, extra, err := b.resolveGitDirAndTailInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -182,7 +190,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			return gitText(env, "git.show", out, dropped, err)
 		},
 		"branch": func(ctx context.Context, args []any) (any, error) {
-			repoDir, _, err := b.resolveGitDirAndTail(env.Cwd, args)
+			repoDir, _, err := b.resolveGitDirAndTailInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -195,14 +203,24 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 				return nil, err
 			}
 			repoDir := env.Cwd
-			if subCwd := firstString(opts, "cwd", "repo"); subCwd != "" {
-				resolvedRepo, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, subCwd)
+			if subCwd := firstString(opts, "cwd", "repo"); subCwd != "" || firstString(opts, "workspace", "ws") != "" {
+				rawDir, dErr := resolveDirInEnv(env, subCwd, opts)
+				if dErr != nil {
+					return nil, dErr
+				}
+				resolvedRepo, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, rawDir)
 				if rErr != nil {
 					return nil, rErr
 				}
 				repoDir = resolvedRepo
 			}
-			absFile, err := b.Policy.ResolveAndCheckRead(repoDir, targetPath)
+			resolvedTarget := targetPath
+			if firstString(opts, "workspace", "ws") == "" {
+				if expanded, rErr := resolvePathInEnv(env, targetPath, nil); rErr == nil {
+					resolvedTarget = expanded
+				}
+			}
+			absFile, err := b.Policy.ResolveAndCheckRead(repoDir, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -224,8 +242,12 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			repoDir := env.Cwd
 			if len(args) > 1 {
 				if m, ok := args[1].(map[string]any); ok {
-					if subCwd := firstString(m, "cwd", "repo", "path"); subCwd != "" {
-						resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, subCwd)
+					if subCwd := firstString(m, "cwd", "repo", "path"); subCwd != "" || firstString(m, "workspace", "ws") != "" {
+						rawDir, dErr := resolveDirInEnv(env, subCwd, m)
+						if dErr != nil {
+							return nil, dErr
+						}
+						resolved, rErr := b.Policy.ResolveAndCheckRead(env.Cwd, rawDir)
 						if rErr != nil {
 							return nil, rErr
 						}
@@ -568,6 +590,15 @@ type checkSpec struct {
 
 // RunChecksBatch runs multiple build/lint/test commands concurrently and returns a unified pass/fail envelope.
 func (b *ShellGitBinder) RunChecksBatch(ctx context.Context, baseCwd string, args []any) (map[string]any, error) {
+	return b.RunChecksBatchInEnv(ctx, &sandbox.ExecutionEnv{Cwd: baseCwd}, args)
+}
+
+// RunChecksBatchInEnv runs checks with workspace-alias awareness from env.
+func (b *ShellGitBinder) RunChecksBatchInEnv(ctx context.Context, env *sandbox.ExecutionEnv, args []any) (map[string]any, error) {
+	baseCwd := ""
+	if env != nil {
+		baseCwd = env.Cwd
+	}
 	if len(args) == 0 || args[0] == nil {
 		return nil, errors.New("checks requires an array of commands or { commands: [...] }")
 	}
@@ -589,8 +620,12 @@ func (b *ShellGitBinder) RunChecksBatch(ctx context.Context, baseCwd string, arg
 		rawList, _ = m["commands"].([]any)
 	}
 	if opts != nil {
-		if topCwd := firstString(opts, "cwd"); topCwd != "" {
-			resolved, rErr := b.Policy.ResolveAndCheckRead(baseCwd, topCwd)
+		if topCwd := firstString(opts, "cwd"); topCwd != "" || firstString(opts, "workspace", "ws") != "" {
+			rawDir, dErr := resolveDirInEnv(env, topCwd, opts)
+			if dErr != nil {
+				return nil, dErr
+			}
+			resolved, rErr := b.Policy.ResolveAndCheckRead(baseCwd, rawDir)
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -636,8 +671,20 @@ func (b *ShellGitBinder) RunChecksBatch(ctx context.Context, baseCwd string, arg
 			}
 			subDir := baseCwd
 			hasCustomCwd := customBaseCwd
-			if c := firstString(v, "cwd"); c != "" {
-				resolved, rErr := b.Policy.ResolveAndCheckRead(baseCwd, c)
+			if c, ws := firstString(v, "cwd"), firstString(v, "workspace", "ws"); c != "" || ws != "" {
+				rawDir := c
+				checkBase := baseCwd
+				if ws != "" || strings.HasPrefix(strings.TrimSpace(c), "@") {
+					var dErr error
+					rawDir, dErr = resolveDirInEnv(env, c, v)
+					if dErr != nil {
+						return nil, dErr
+					}
+					if env != nil && env.Cwd != "" {
+						checkBase = env.Cwd
+					}
+				}
+				resolved, rErr := b.Policy.ResolveAndCheckRead(checkBase, rawDir)
 				if rErr != nil {
 					return nil, rErr
 				}
@@ -692,6 +739,9 @@ func (b *ShellGitBinder) RunChecksBatch(ctx context.Context, baseCwd string, arg
 				if s.hasCwd {
 					entry["cwd"] = cleanSlash(s.cwd)
 				}
+				if wsName := workspaceNameForPath(env, s.cwd); wsName != "" {
+					entry["workspace"] = wsName
+				}
 				results[i] = entry
 				return
 			}
@@ -699,6 +749,9 @@ func (b *ShellGitBinder) RunChecksBatch(ctx context.Context, baseCwd string, arg
 			r["command"] = s.command
 			if s.hasCwd {
 				r["cwd"] = cleanSlash(s.cwd)
+			}
+			if wsName := workspaceNameForPath(env, s.cwd); wsName != "" {
+				r["workspace"] = wsName
 			}
 			results[i] = r
 		}(idx, sp)
@@ -1314,13 +1367,25 @@ func parseCmdAndOpts(args []any) (string, map[string]any, error) {
 // resolveGitDirAndTail supports targeting external repositories via `{ cwd: "D:/OtherRepo", ... }`
 // (or passing a directory path to `git.status("D:/OtherRepo")`).
 func (b *ShellGitBinder) resolveGitDirAndTail(baseCwd string, args []any) (string, []string, error) {
+	return b.resolveGitDirAndTailInEnv(&sandbox.ExecutionEnv{Cwd: baseCwd}, args)
+}
+
+func (b *ShellGitBinder) resolveGitDirAndTailInEnv(env *sandbox.ExecutionEnv, args []any) (string, []string, error) {
+	baseCwd := ""
+	if env != nil {
+		baseCwd = env.Cwd
+	}
 	if len(args) == 0 || args[0] == nil {
 		return baseCwd, nil, nil
 	}
 	if m, ok := args[0].(map[string]any); ok {
 		repoDir := baseCwd
-		if sub := firstString(m, "cwd", "repo", "repoPath"); sub != "" {
-			resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, sub)
+		if sub, ws := firstString(m, "cwd", "repo", "repoPath"), firstString(m, "workspace", "ws"); sub != "" || ws != "" {
+			rawDir, dErr := resolveDirInEnv(env, sub, m)
+			if dErr != nil {
+				return "", nil, dErr
+			}
+			resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir)
 			if err != nil {
 				return "", nil, err
 			}
@@ -1329,16 +1394,19 @@ func (b *ShellGitBinder) resolveGitDirAndTail(baseCwd string, args []any) (strin
 		tail, err := optionalGitTailArgs(args)
 		return repoDir, tail, err
 	}
-	// If first arg is a string with no git flags (e.g. `git.status("D:/OtherRepo")`), check if it's an existing directory
+	// If first arg is a string with no git flags (e.g. `git.status("D:/OtherRepo")` or `git.status("mcplex")`),
+	// check if it resolves to an existing workspace or directory.
 	if s, ok := args[0].(string); ok && !strings.HasPrefix(strings.TrimSpace(s), "-") && !strings.ContainsAny(s, " \t") {
-		if resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, s); err == nil {
-			if fi, stErr := os.Stat(resolved); stErr == nil && fi.IsDir() {
-				var rest []string
-				var err error
-				if len(args) > 1 {
-					rest, err = optionalGitTailArgs(args[1:])
+		if rawDir, dErr := resolveDirInEnv(env, s, nil); dErr == nil {
+			if resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir); err == nil {
+				if fi, stErr := os.Stat(resolved); stErr == nil && fi.IsDir() {
+					var rest []string
+					var err error
+					if len(args) > 1 {
+						rest, err = optionalGitTailArgs(args[1:])
+					}
+					return resolved, rest, err
 				}
-				return resolved, rest, err
 			}
 		}
 	}
@@ -1369,7 +1437,7 @@ var (
 		"--abbrev-commit": true, "--no-abbrev-commit": true,
 		"-w": true, "--ignore-all-space": true, "-b": true, "--ignore-space-change": true,
 	}
-	gitPassKeys = map[string]bool{"cwd": true, "repo": true, "repoPath": true}
+	gitPassKeys = map[string]bool{"cwd": true, "repo": true, "repoPath": true, "workspace": true, "ws": true}
 )
 
 // optionalGitTailArgs turns git.* arguments (string, array, or options object) into git args.

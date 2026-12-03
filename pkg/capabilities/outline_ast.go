@@ -46,11 +46,18 @@ type ASTBinder struct {
 func (b *ASTBinder) Bind(env *sandbox.ExecutionEnv) error {
 	asyncMethods := map[string]sandbox.AsyncHostFunc{
 		"outline": func(_ context.Context, args []any) (any, error) {
-			targetPath, err := requireStringArg(args, 0, "path")
+			targetPath, opts, err := parsePathAndOpts(args)
 			if err != nil {
 				return nil, err
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			if strings.TrimSpace(targetPath) == "" {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+			}
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -68,9 +75,15 @@ func (b *ASTBinder) Bind(env *sandbox.ExecutionEnv) error {
 				env.AddWarning(fmt.Sprintf("ast.outlines: only first 50 of %d files outlined; call again for the rest", len(paths)))
 				paths = paths[:50]
 			}
+			opts := optsAt(args, 1)
 			results := make([]FileOutline, len(paths))
 			outlineOne := func(i int, p string) {
-				absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, p)
+				resolvedP, rErr := resolvePathInEnv(env, p, opts)
+				if rErr != nil {
+					results[i] = FileOutline{File: p, Symbols: []SymbolInfo{}, Error: rErr.Error()}
+					return
+				}
+				absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedP)
 				if err != nil {
 					results[i] = FileOutline{File: p, Symbols: []SymbolInfo{}, Error: err.Error()}
 					return
@@ -122,7 +135,11 @@ func (b *ASTBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if len(args) > 2 {
 				opts, _ = args[2].(map[string]any)
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -203,7 +220,12 @@ func (b *ASTBinder) Bind(env *sandbox.ExecutionEnv) error {
 					lineNum = n
 				}
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, targetPath)
+			opts := optsAt(args, 2)
+			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+			if err != nil {
+				return nil, err
+			}
+			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
 			if err != nil {
 				return nil, err
 			}

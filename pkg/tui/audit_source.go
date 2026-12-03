@@ -459,6 +459,11 @@ func normalizeAuditEvent(ev *events.Event, seq *atomic.Int64) {
 	} else if ev.SessionLabel == "" && ev.Cwd != "" {
 		_, ev.SessionLabel = workspaceSessionFromCwd(ev.Cwd)
 	}
+	if len(ev.Workspaces) > 1 && (ev.SessionLabel == "" || ev.SessionLabel == filepath.Base(filepath.Clean(ev.Cwd))) {
+		if lbl := formatMultiWorkspaceLabel(ev.Workspace, ev.Workspaces); lbl != "" {
+			ev.SessionLabel = lbl
+		}
+	}
 	if ev.StreamID != "" && ev.RunID != "" && !strings.HasPrefix(ev.StreamID, ev.RunID+":") {
 		ev.StreamID = ev.RunID + ":" + ev.StreamID
 	}
@@ -481,6 +486,55 @@ func workspaceSessionFromCwd(cwd string) (string, string) {
 	return sid, lbl
 }
 
+func workspaceSessionFromAuditEntry(e audit.Entry) (string, string) {
+	sid, lbl := workspaceSessionFromCwd(e.Cwd)
+	if len(e.Workspaces) > 1 {
+		if multi := formatMultiWorkspaceLabel(e.Workspace, e.Workspaces); multi != "" {
+			lbl = multi
+		}
+		normNames := make([]string, 0, len(e.Workspaces))
+		for _, w := range e.Workspaces {
+			w = strings.ToLower(strings.TrimSpace(w))
+			if w != "" {
+				normNames = append(normNames, w)
+			}
+		}
+		sort.Strings(normNames)
+		if len(normNames) > 1 {
+			sid = "ws:" + strings.Join(normNames, "|")
+		}
+	}
+	return sid, lbl
+}
+
+func formatMultiWorkspaceLabel(primary string, workspaces []string) string {
+	var clean []string
+	seen := map[string]bool{}
+	p := strings.TrimSpace(primary)
+	if p != "" {
+		clean = append(clean, p)
+		seen[strings.ToLower(p)] = true
+	}
+	for _, w := range workspaces {
+		w = strings.TrimSpace(w)
+		if w == "" || seen[strings.ToLower(w)] {
+			continue
+		}
+		seen[strings.ToLower(w)] = true
+		clean = append(clean, w)
+	}
+	switch len(clean) {
+	case 0:
+		return ""
+	case 1:
+		return clean[0]
+	case 2:
+		return clean[0] + " + " + clean[1]
+	default:
+		return fmt.Sprintf("%s +%d", clean[0], len(clean)-1)
+	}
+}
+
 // SynthesizeEventsFromAuditEntry converts a historical `executions.jsonl` Entry into a complete
 // `KindExecStart` -> child capability cards -> `KindExecEnd` sequence for the interactive TUI.
 func SynthesizeEventsFromAuditEntry(e audit.Entry) []events.Event {
@@ -492,7 +546,7 @@ func SynthesizeEventsFromAuditEntry(e audit.Entry) []events.Event {
 	if strings.TrimSpace(e.Cwd) != "" {
 		cwd = filepath.ToSlash(filepath.Clean(e.Cwd))
 	}
-	sid, slabel := workspaceSessionFromCwd(e.Cwd)
+	sid, slabel := workspaceSessionFromAuditEntry(e)
 	title := strings.TrimSpace(e.Title)
 	if title == "" {
 		title = "vm_exec"
@@ -508,6 +562,8 @@ func SynthesizeEventsFromAuditEntry(e audit.Entry) []events.Event {
 		RunID:        runID,
 		Tool:         "exec",
 		Cwd:          cwd,
+		Workspace:    e.Workspace,
+		Workspaces:   append([]string(nil), e.Workspaces...),
 		Title:        title,
 		Status:       "running",
 		Detail:       codePrev,
@@ -539,7 +595,7 @@ func synthesizeExecEndFromEntry(e audit.Entry) events.Event {
 	if strings.TrimSpace(e.Cwd) != "" {
 		cwd = filepath.ToSlash(filepath.Clean(e.Cwd))
 	}
-	sid, slabel := workspaceSessionFromCwd(e.Cwd)
+	sid, slabel := workspaceSessionFromAuditEntry(e)
 	title := strings.TrimSpace(e.Title)
 	if title == "" {
 		title = "vm_exec"
@@ -583,6 +639,8 @@ func synthesizeExecEndFromEntry(e audit.Entry) events.Event {
 		RunID:        runID,
 		Tool:         "exec",
 		Cwd:          cwd,
+		Workspace:    e.Workspace,
+		Workspaces:   append([]string(nil), e.Workspaces...),
 		Title:        title,
 		Status:       status,
 		DurationMs:   e.DurationMs,

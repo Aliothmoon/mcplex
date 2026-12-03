@@ -37,12 +37,16 @@ func (b *TasksBinder) Bind(env *sandbox.ExecutionEnv) error {
 			req.Command = first
 			if len(args) > 1 {
 				if opts, ok := args[1].(map[string]any); ok {
-					applyStartOpts(&req, opts, env.Cwd)
+					if err := applyStartOptsInEnv(&req, opts, env); err != nil {
+						return nil, err
+					}
 				}
 			}
 		case map[string]any:
 			req.Command = firstString(first, "command", "cmd")
-			applyStartOpts(&req, first, env.Cwd)
+			if err := applyStartOptsInEnv(&req, first, env); err != nil {
+				return nil, err
+			}
 		default:
 			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "first argument must be a command string or options object")
 		}
@@ -187,12 +191,28 @@ func (b *TasksBinder) Bind(env *sandbox.ExecutionEnv) error {
 	return env.SetNamespace("tasks", fns, nil)
 }
 
-func applyStartOpts(req *tasks.StartRequest, opts map[string]any, defaultCwd string) {
-	if c := firstString(opts, "cwd"); c != "" {
-		req.Cwd = c
+func applyStartOptsInEnv(req *tasks.StartRequest, opts map[string]any, env *sandbox.ExecutionEnv) error {
+	defaultCwd := ""
+	if env != nil {
+		defaultCwd = env.Cwd
+	}
+	if c, ws := firstString(opts, "cwd"), firstString(opts, "workspace", "ws"); c != "" || ws != "" {
+		resolved, err := resolveDirInEnv(env, c, opts)
+		if err != nil {
+			return err
+		}
+		req.Cwd = resolved
+		if ws != "" {
+			req.Workspace = ws
+		}
 	} else if req.Cwd == "" {
 		req.Cwd = defaultCwd
 	}
+	applyStartOptsFields(req, opts)
+	return nil
+}
+
+func applyStartOptsFields(req *tasks.StartRequest, opts map[string]any) {
 	req.Shell = firstString(opts, "shell")
 	req.Daemon = optBool(opts, "daemon", false)
 	req.Name = firstString(opts, "name")

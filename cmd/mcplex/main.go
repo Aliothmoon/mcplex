@@ -31,6 +31,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/skill"
 	"github.com/aliothmoon/mcplex/pkg/tui"
 	"github.com/aliothmoon/mcplex/pkg/version"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 const (
@@ -107,7 +108,8 @@ Commands:
   version                    Print version
 
 Core serve flags:
-  --cwd <dir>                Workspace root directory (default: current dir)
+  -w, --workspace <spec>     Mount workspace root (repeatable: [name=]path[:ro|rw]; first is primary)
+  --cwd <dir>                Primary workspace root directory (default: current dir; alias for single -w)
   --http <addr[/path]>       Serve Streamable HTTP (e.g. 127.0.0.1:8787 or :8787/mcp)
   --ui                       Start HTTP (default 127.0.0.1:8787) with interactive TUI
   --token <secret>           Bearer token for HTTP mode (or MCPLEX_TOKEN env)
@@ -213,7 +215,9 @@ func runServe(args []string) int {
 	publicURL := fs.String("public-url", "", "Public HTTPS origin of this server when exposed through a tunnel (e.g. https://mcp.example.com); allowed as Host and used as OAuth issuer")
 	oauthEnabled := fs.Bool("oauth", false, "HTTP mode: act as an OAuth 2.1 authorization server so OAuth-only MCP clients (e.g. Gemini custom apps) can connect; needs --public-url (--token is auto-generated in --ui if omitted)")
 
-	var extraRoots, mcpConfigs, policyFiles stringListFlag
+	var wsSpecs, extraRoots, mcpConfigs, policyFiles stringListFlag
+	fs.Var(&wsSpecs, "workspace", "Mount workspace root (repeatable: [name=]path[:ro|rw]; first is primary)")
+	fs.Var(&wsSpecs, "w", "Short alias for --workspace")
 	fs.Var(&extraRoots, "allow-root", "Additional allowed workspace root (repeatable)")
 	fs.Var(&mcpConfigs, "mcp-config", "Downstream mcpServers JSON config path (repeatable)")
 	fs.Var(&policyFiles, "policy-file", "Custom JSON policy file (repeatable)")
@@ -298,9 +302,15 @@ func runServe(args []string) int {
 		}
 	}
 
+	parsedWS, wsErr := parseWorkspaceFlags(wsSpecs)
+	if wsErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid --workspace value: %v\n", wsErr)
+		return 1
+	}
 	eng := ptcruntime.NewEngineWithOptions(ptcruntime.EngineOptions{
 		DataDir:               *dataDir,
 		DefaultCwd:            *cwd,
+		Workspaces:            parsedWS,
 		DefaultMaxOutputBytes: *maxOut,
 		StrictWorkspace:       *strictRoot,
 		ExtraRoots:            extraRoots,
@@ -481,7 +491,9 @@ func runStandalone(args []string) int {
 	trustWsMCP := fs.Bool("trust-workspace-mcp", false, "Opt in to <workspace>/.agents/mcp_config.json")
 	timeoutMs := fs.Int("timeout", 20000, "Timeout in milliseconds")
 	maxOut := fs.Int("max-output", 65536, "Max output UTF-8 bytes")
-	var extraRoots, mcpConfigs, policyFiles stringListFlag
+	var wsSpecs, extraRoots, mcpConfigs, policyFiles stringListFlag
+	fs.Var(&wsSpecs, "workspace", "Mount workspace root (repeatable: [name=]path[:ro|rw]; first is primary)")
+	fs.Var(&wsSpecs, "w", "Short alias for --workspace")
 	fs.Var(&extraRoots, "allow-root", "Additional allowed workspace root (repeatable)")
 	fs.Var(&mcpConfigs, "mcp-config", "Downstream mcpServers JSON config path (repeatable)")
 	fs.Var(&policyFiles, "policy-file", "Custom JSON policy file (repeatable)")
@@ -510,9 +522,15 @@ func runStandalone(args []string) int {
 		return 1
 	}
 
+	parsedWS, wsErr := parseWorkspaceFlags(wsSpecs)
+	if wsErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid --workspace value: %v\n", wsErr)
+		return 1
+	}
 	eng := ptcruntime.NewEngineWithOptions(ptcruntime.EngineOptions{
 		DataDir:               *dataDir,
 		DefaultCwd:            *cwd,
+		Workspaces:            parsedWS,
 		DefaultMaxOutputBytes: *maxOut,
 		StrictWorkspace:       *strictRoot,
 		ExtraRoots:            extraRoots,
@@ -770,4 +788,19 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		positional = append(positional, rest[0])
 		rest = rest[1:]
 	}
+}
+
+func parseWorkspaceFlags(specs []string) ([]workspace.Workspace, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	out := make([]workspace.Workspace, 0, len(specs))
+	for _, raw := range specs {
+		w, err := workspace.ParseSpec(raw, "flag")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, nil
 }

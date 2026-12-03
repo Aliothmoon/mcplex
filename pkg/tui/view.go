@@ -1062,7 +1062,8 @@ func (m *Model) formatGroupHeader(g *runGroup, selected, hovered bool, feedW int
 	if !g.isExec {
 		dot, title := m.renderStyledOpCall(g.startEv)
 		sessBadge := m.renderInlineSessionBadge(g.startEv.SessionID)
-		left := fmt.Sprintf("%s %s %s %s%s", rail, arrow, dot, sessBadge, title)
+		wsBadge := m.renderInlineWorkspaceBadge(g.startEv)
+		left := fmt.Sprintf("%s %s %s %s%s%s", rail, arrow, dot, sessBadge, wsBadge, title)
 		var rightParts []string
 		if g.startEv.Summary != "" {
 			if g.startEv.Status == "running" {
@@ -1106,9 +1107,11 @@ func (m *Model) formatGroupHeader(g *runGroup, selected, hovered bool, feedW int
 		title = "exec"
 	}
 	sessBadge := m.renderInlineSessionBadge(g.startEv.SessionID)
-	left := fmt.Sprintf("%s %s %s %s%s %s",
+	wsBadge := m.renderInlineWorkspaceBadge(g.startEv)
+	left := fmt.Sprintf("%s %s %s %s%s%s %s",
 		rail, arrow, dot,
 		sessBadge,
+		wsBadge,
 		styleDim.Render("exec"),
 		styleGroupText.Render(title))
 	right := strings.Join(rightParts, styleFooterSep.Render("  ·  ")) + " "
@@ -1160,8 +1163,9 @@ func (m *Model) formatChildHeader(ch *childItem, isLast, selected, hovered bool,
 		}
 	}
 
-	left := fmt.Sprintf("%s  %s %s %s %s",
-		rail, styleTreeConn.Render(conn), arrow, dot, callText)
+	wsBadge := m.renderInlineWorkspaceBadge(ev)
+	left := fmt.Sprintf("%s  %s %s %s %s%s",
+		rail, styleTreeConn.Render(conn), arrow, dot, wsBadge, callText)
 	right := ""
 	if len(rightParts) > 0 {
 		right = strings.Join(rightParts, styleFooterSep.Render("  ·  ")) + " "
@@ -2033,6 +2037,26 @@ func (m *Model) renderInlineSessionBadge(sid string) string {
 		name = string([]rune(name)[:13]) + "…"
 	}
 	return st.Render("["+name+"]") + " "
+}
+
+func (m *Model) renderInlineWorkspaceBadge(ev events.Event) string {
+	ws := strings.TrimSpace(ev.Workspace)
+	if ws == "" {
+		return ""
+	}
+	multi := len(ev.Workspaces) > 1
+	if !multi && ev.SessionID != "" {
+		if info := m.sessionByID[ev.SessionID]; info != nil && len(info.workspaces) > 1 {
+			multi = true
+		}
+	}
+	if !multi {
+		return ""
+	}
+	if len([]rune(ws)) > 14 {
+		ws = string([]rune(ws)[:13]) + "…"
+	}
+	return styleDim.Render("@"+ws) + " "
 }
 
 // compositeSessionPickerModal overlays a sleek GrokNight rounded session switcher popup.

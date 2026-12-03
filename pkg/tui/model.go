@@ -173,15 +173,16 @@ type modalRect struct {
 }
 
 type sessionInfo struct {
-	id       string
-	label    string
-	cwd      string
-	runs     int
-	crud     int
-	tasks    int
-	active   int
-	lastTs   string
-	colorIdx int
+	id         string
+	label      string
+	cwd        string
+	workspaces []string
+	runs       int
+	crud       int
+	tasks      int
+	active     int
+	lastTs     string
+	colorIdx   int
 }
 
 type pickerRowZone struct {
@@ -1824,6 +1825,9 @@ func (m *Model) recordSessionEvent(ev events.Event) {
 	if ev.Cwd != "" {
 		info.cwd = ev.Cwd
 	}
+	if len(ev.Workspaces) > 0 {
+		info.workspaces = append([]string(nil), ev.Workspaces...)
+	}
 	if ts := shortTimestamp(ev.Timestamp); ts != "" {
 		info.lastTs = ts
 	}
@@ -2165,6 +2169,15 @@ func buildDetailContent(ev events.Event, endEv *events.Event, wrapW int) (badge,
 	var metaParts []string
 	if ev.Tool != "" {
 		metaParts = append(metaParts, "Tool: "+ev.Tool)
+	}
+	if len(ev.Workspaces) > 1 {
+		if ev.Workspace != "" {
+			metaParts = append(metaParts, fmt.Sprintf("Workspace: %s (%s)", ev.Workspace, strings.Join(ev.Workspaces, ", ")))
+		} else {
+			metaParts = append(metaParts, "Workspaces: "+strings.Join(ev.Workspaces, ", "))
+		}
+	} else if ev.Workspace != "" {
+		metaParts = append(metaParts, "Workspace: "+ev.Workspace)
 	}
 	if ev.Cwd != "" {
 		metaParts = append(metaParts, "Cwd: "+ev.Cwd)
