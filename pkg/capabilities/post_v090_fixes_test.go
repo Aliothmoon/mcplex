@@ -146,3 +146,42 @@ return { tagType, trackedBody, filtersErr, showMissingKind, queryMissingKind };
 		t.Fatalf("expected NotFound for missing path in HEAD, got show=%v query=%v", m["showMissingKind"], m["queryMissingKind"])
 	}
 }
+
+func TestShRunUndefinedFileError(t *testing.T) {
+	dir := t.TempDir()
+	pol := policy.NewEngine(dir)
+	binders := []sandbox.Binder{
+		&ShellGitBinder{Policy: pol},
+	}
+
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:     dir,
+		Timeout: 10 * time.Second,
+		Code: `
+let undefErr = "";
+try {
+  const cxx: any = undefined;
+  await sh.run(cxx, ["--version"]);
+} catch (e) {
+  undefErr = e.name + ":" + e.message;
+}
+let noArgErr = "";
+try {
+  await (sh.run as any)();
+} catch (e) {
+  noArgErr = e.name + ":" + e.message;
+}
+return { undefErr, noArgErr };
+`,
+	}, binders...)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if !strings.Contains(m["undefErr"].(string), "undefined/null") {
+		t.Fatalf("expected undefined/null diagnostic for sh.run(undefined, ...), got %v", m["undefErr"])
+	}
+	if !strings.Contains(m["noArgErr"].(string), "pass (file, args?, opts?)") {
+		t.Fatalf("expected signature hint for sh.run(), got %v", m["noArgErr"])
+	}
+}

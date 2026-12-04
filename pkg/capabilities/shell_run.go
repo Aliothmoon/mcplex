@@ -22,8 +22,11 @@ import (
 // parseRunArgs accepts `sh.run(file, args?, opts?)` and `sh.run([file, ...args], opts?)`.
 // Empty-string arguments are kept (e.g. `git commit -m ""`).
 func parseRunArgs(args []any) (file string, argv []string, opts map[string]any, err error) {
-	if len(args) == 0 || args[0] == nil {
+	if len(args) == 0 {
 		return "", nil, nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "pass (file, args?, opts?) or ([file, ...args], opts?)")
+	}
+	if args[0] == nil {
+		return "", nil, nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "first argument 'file' is undefined/null; pass (file, args?, opts?) or ([file, ...args], opts?)")
 	}
 	rest := args[1:]
 	switch first := args[0].(type) {
