@@ -45,6 +45,7 @@ var allowedGitReadSubcommands = map[string]bool{
 	"name-rev":     true,
 	"diff-tree":    true,
 	"check-ignore": true,
+	"cat-file":     true,
 }
 
 var shellStreamSeq atomic.Int64
@@ -966,6 +967,16 @@ func validateReadOnlyGitArgs(gitArgs []string) error {
 			return nil
 		}
 		return fmt.Errorf("only read-only 'git remote [-v]', 'git remote show' and 'git remote get-url' are allowed in git.* (got '%s')", rest[i])
+	case "cat-file":
+		for _, a := range rest {
+			if a == "--" {
+				break
+			}
+			if a == "--filters" || a == "--textconv" || strings.HasPrefix(a, "--batch") {
+				return fmt.Errorf("disallowed git cat-file flag '%s' in read-only git query", a)
+			}
+		}
+		return nil
 	case "worktree":
 		if len(rest) == 0 || rest[0] != "list" {
 			return fmt.Errorf("only read-only 'git worktree list' is allowed in git.* (use sh.exec for worktree mutations)")
@@ -1221,7 +1232,15 @@ func runReadOnlyGit(ctx context.Context, cwd string, gitArgs []string) (string, 
 		if sub == "grep" && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
 			return "", 0, nil
 		}
-		return "", 0, fmt.Errorf("git %s failed: %s", sub, strings.TrimSpace(stderr.String()))
+		errMsg := strings.TrimSpace(stderr.String())
+		lowErr := strings.ToLower(errMsg)
+		if strings.Contains(lowErr, "does not exist in '") ||
+			strings.Contains(lowErr, "exists on disk, but not in '") ||
+			strings.Contains(lowErr, "not a valid object name") ||
+			strings.Contains(lowErr, "unknown revision or path not in the working tree") {
+			return "", 0, sandbox.NewHostError(sandbox.KindNotFound, nil, "git %s failed: %s", sub, errMsg)
+		}
+		return "", 0, fmt.Errorf("git %s failed: %s", sub, errMsg)
 	}
 	text := strings.TrimRight(stdout.String(), "\r\n")
 	dropped := stdout.droppedBytes()

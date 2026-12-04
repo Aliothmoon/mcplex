@@ -72,7 +72,9 @@ var rawCommandRules = []commandRule{
 	rule("recursive chmod/chown on / or ~", `(?i)\b(?:chmod|chown|chgrp)\s+(?:`+seg+`*\s)?(?:-[a-z]*R[a-z]*|--recursive)\s+(?:`+seg+`*\s)?["']?(?:/|~/?)["']?(?:\s|$)`),
 	rule("moves /", `(?i)\bmv\s+(?:-[a-z]+\s+)*["']?/["']?(?:\s|$)`),
 	rule("fork bomb", `:\s*\(\s*\)\s*\{`+`[^}]*:\s*\|\s*:`),
-	rule("runs remote code", `(?i)\b(?:curl|wget|fetch|irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|perl|ruby|node|iex|invoke-expression)\b`),
+	ruleVeto("runs remote code",
+		`(?i)\b(?:curl|wget|fetch|irm|iwr|invoke-restmethod|invoke-webrequest)\b(?:[^\n;&"']|"[^"]*"|'[^']*')*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|perl|ruby|node|iex|invoke-expression)(?:\.exe)?\b(?:[^\n;&|"']|"[^"]*"|'[^']*')*`,
+		isSafeRemoteDataPipe),
 	rule("runs remote code", `(?i)\b(?:sh|bash|zsh|dash|ksh)\b`+seg+`*(?:<\(|\$\()\s*(?:curl|wget)\b`),
 	rule("runs encoded code", `(?i)\bbase64\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python[0-9.]*|perl|iex)\b`),
 
@@ -143,16 +145,115 @@ func matchBuiltinCommandGuard(cmdLine string) string {
 	return ""
 }
 
+var (
+	safePipeInterpRE   = regexp.MustCompile(`(?i)^(python[0-9.]*|node|perl|ruby)(?:\.exe)?\s+(.+)$`)
+	safePythonModRE    = regexp.MustCompile(`(?i)^-m\s+(?:json(?:\.tool)?|base64|pprint)\b`)
+	safeInlineFlagRE   = regexp.MustCompile(`(?i)^(?:-[a-zA-Z]*[cep]|--eval)\s+`)
+	unsafeInlineExecRE = regexp.MustCompile(`(?i)\b(?:exec|eval|compile|__import__|subprocess|system|popen|spawn|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
+)
+
+// isSafeRemoteDataPipe vetoes the `runs remote code` guard ONLY when a curl/wget response is piped into
+// an explicit local data-parsing snippet (`python -c "import sys,json; ..."`, `python -m json.tool`,
+// `node -e "JSON.parse(...)"`) that does NOT execute stdin or dynamic code. Piping into shells (`sh`/`bash`/
+// `pwsh`/`iex`), `sudo`, bare interpreters (`| python`, `| python -`, `| node`), or inline scripts calling
+// `exec`/`eval`/`subprocess`/`system` remains blocked.
+var remotePipeExecVerbRE = regexp.MustCompile(`(?i)^(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|perl|ruby|node|iex|invoke-expression)(?:\.exe)?(?:\s|$)`)
+
+// splitUnquotedPipes splits a shell pipeline on unquoted `|` (skipping `||` and quoted strings).
+func splitUnquotedPipes(s string) []string {
+	var parts []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '|' {
+			if i+1 < len(s) && s[i+1] == '|' {
+				cur.WriteString("||")
+				i++
+				continue
+			}
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+// isSafeRemoteDataPipe vetoes the `runs remote code` guard ONLY when EVERY interpreter stage after
+// curl/wget is an explicit local data-parsing snippet (`python -c "import sys,json; ..."`,
+// `python -m json.tool`, `node -e "JSON.parse(...)"`) that does NOT execute stdin or dynamic code.
+// Piping into shells (`sh`/`bash`/`pwsh`/`iex`), `sudo`, bare interpreters (`| python`, `| python -`,
+// `| node`), or inline scripts calling `exec`/`eval`/`subprocess`/`system` remains blocked.
+func isSafeRemoteDataPipe(match string) bool {
+	stages := splitUnquotedPipes(match)
+	if len(stages) < 2 {
+		return false
+	}
+	checkedAny := false
+	for _, rawStage := range stages[1:] {
+		rhs := strings.TrimSpace(rawStage)
+		if rhs == "" || !remotePipeExecVerbRE.MatchString(rhs) {
+			continue
+		}
+		checkedAny = true
+		lowRHS := strings.ToLower(rhs)
+		if strings.HasPrefix(lowRHS, "sudo ") || strings.HasPrefix(lowRHS, "sudo\t") {
+			return false
+		}
+		m := safePipeInterpRE.FindStringSubmatch(rhs)
+		if m == nil {
+			// Shells (sh, bash, pwsh, iex, etc.) and bare interpreters without arguments are never vetoed.
+			return false
+		}
+		interp := strings.ToLower(m[1])
+		rest := strings.TrimSpace(m[2])
+		if strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest) {
+			continue
+		}
+		if !safeInlineFlagRE.MatchString(rest) {
+			return false
+		}
+		// Reject inline code that dynamically executes stdin/strings or spawns OS commands.
+		if unsafeInlineExecRE.MatchString(rest) {
+			return false
+		}
+	}
+	return checkedAny
+}
+
 func matchRawCommandRules(s string) string {
 	for _, r := range rawCommandRules {
-		loc := r.re.FindStringIndex(s)
-		if loc == nil {
+		if r.veto == nil {
+			if r.re.MatchString(s) {
+				return r.name
+			}
 			continue
 		}
-		if r.veto != nil && r.veto(s[loc[0]:loc[1]]) {
-			continue
+		for _, loc := range r.re.FindAllStringIndex(s, -1) {
+			if !r.veto(s[loc[0]:loc[1]]) {
+				return r.name
+			}
 		}
-		return r.name
 	}
 	return ""
 }

@@ -1,0 +1,148 @@
+package capabilities
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aliothmoon/mcplex/pkg/policy"
+	"github.com/aliothmoon/mcplex/pkg/sandbox"
+)
+
+func TestCppMultiLevelNamespaceSymbolResolution(t *testing.T) {
+	dir := t.TempDir()
+	cppSrc := `namespace other {}
+
+void asst::Controller::connect(int port) {
+    int x = port + 1;
+    (void)x;
+}
+
+template <typename T>
+void asst::Box<T>::reset() {
+    return;
+}
+`
+	cppPath := filepath.Join(dir, "Controller.cpp")
+	if err := os.WriteFile(cppPath, []byte(cppSrc), 0o644); err != nil {
+		t.Fatalf("write cpp: %v", err)
+	}
+
+	pol := policy.NewEngine(dir)
+	locks := NewFileLockTable()
+	binders := []sandbox.Binder{
+		&ASTBinder{Policy: pol},
+		&EditTxBinder{Policy: pol, Locks: locks},
+	}
+
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:     dir,
+		Timeout: 10 * time.Second,
+		Code: `
+const ol = await ast.outline("Controller.cpp");
+const fullRead = await ast.read("Controller.cpp", "asst::Controller::connect");
+const shortRead = await ast.read("Controller.cpp", "Controller::connect");
+const tmplRead = await ast.read("Controller.cpp", "asst::Box<T>::reset");
+const tmplShort = await ast.read("Controller.cpp", "Box::reset");
+await edit.replaceSymbol("Controller.cpp", "asst::Controller::connect", "void asst::Controller::connect(int port) {\n    int x = port + 2;\n    (void)x;\n}");
+return {
+  names: ol.symbols.map(s => s.name),
+  fullName: fullRead.name,
+  shortName: shortRead.name,
+  tmplName: tmplRead.name,
+  tmplShortName: tmplShort.name,
+};
+`,
+	}, binders...)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["fullName"] != "asst::Controller::connect" || m["shortName"] != "asst::Controller::connect" {
+		t.Fatalf("unexpected resolved symbol names: %#v", m)
+	}
+	if m["tmplName"] != "asst::Box::reset" || m["tmplShortName"] != "asst::Box::reset" {
+		t.Fatalf("unexpected template symbol names: %#v", m)
+	}
+	updated, _ := os.ReadFile(cppPath)
+	if !strings.Contains(string(updated), "port + 2") {
+		t.Fatalf("edit.replaceSymbol with full namespace failed:\n%s", string(updated))
+	}
+}
+
+func TestGitReadOnlyCatFileAndNotFound(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("hello\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "untracked.md"), []byte("local only\n"), 0o644)
+
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("add", "tracked.txt")
+	runGit("commit", "-q", "-m", "initial")
+	runGit("tag", "-a", "v1.0.0", "-m", "release v1.0.0")
+
+	pol := policy.NewEngine(dir)
+	binders := []sandbox.Binder{
+		&ShellGitBinder{Policy: pol},
+	}
+
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:     dir,
+		Timeout: 10 * time.Second,
+		Code: `
+const tagType = (await git.query("cat-file -t v1.0.0")).trim();
+const trackedBody = (await git.query("cat-file -p HEAD:tracked.txt")).trim();
+
+let filtersErr = "";
+try {
+  await git.query("cat-file --filters HEAD:tracked.txt");
+} catch (e) {
+  filtersErr = e.name + ":" + e.message;
+}
+
+let showMissingKind = "";
+try {
+  await git.show({ ref: "HEAD:untracked.md" });
+} catch (e) {
+  showMissingKind = e.name;
+}
+
+let queryMissingKind = "";
+try {
+  await git.query("show HEAD:does-not-exist.txt");
+} catch (e) {
+  queryMissingKind = e.name;
+}
+
+return { tagType, trackedBody, filtersErr, showMissingKind, queryMissingKind };
+`,
+	}, binders...)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["tagType"] != "tag" || m["trackedBody"] != "hello" {
+		t.Fatalf("unexpected cat-file results: %#v", m)
+	}
+	if !strings.HasPrefix(m["filtersErr"].(string), "BadArgs:") {
+		t.Fatalf("expected --filters to be rejected with BadArgs, got %v", m["filtersErr"])
+	}
+	if m["showMissingKind"] != "NotFound" || m["queryMissingKind"] != "NotFound" {
+		t.Fatalf("expected NotFound for missing path in HEAD, got show=%v query=%v", m["showMissingKind"], m["queryMissingKind"])
+	}
+}

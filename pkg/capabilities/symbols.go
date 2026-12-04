@@ -36,28 +36,74 @@ var containerKinds = map[string]bool{
 
 var goRecvName = regexp.MustCompile(`^\(\*?([A-Za-z_][A-Za-z0-9_]*)\)\.(.+)$`)
 
-// symbolParts returns (receiver-or-"", leaf) for a symbol name, stripping generics: "(*Engine).Run" -> ("Engine","Run").
-func symbolParts(name string) (string, string) {
+// symbolQualifiers returns all qualifying segments (stripping template args) and the leaf name:
+// "(*Engine).Run" -> (["Engine"], "Run"), "asst::Controller::connect" -> (["asst", "Controller"], "connect").
+func symbolQualifiers(name string) ([]string, string) {
 	if m := goRecvName.FindStringSubmatch(name); m != nil {
-		return m[1], m[2]
+		return []string{m[1]}, m[2]
 	}
-	if i := strings.LastIndex(name, "::"); i > 0 { // C++ `Ns::Type::method`
-		recv := name[:i]
-		if j := strings.LastIndex(recv, "::"); j >= 0 {
-			recv = recv[j+2:]
+	if strings.Contains(name, "::") { // C++ / Rust `Ns::Type<T>::method`
+		raw := strings.Split(name, "::")
+		leaf := strings.TrimSpace(raw[len(raw)-1])
+		quals := make([]string, 0, len(raw)-1)
+		for _, seg := range raw[:len(raw)-1] {
+			seg = strings.TrimSpace(seg)
+			if k := strings.IndexByte(seg, '<'); k > 0 {
+				seg = seg[:k]
+			}
+			if seg != "" {
+				quals = append(quals, seg)
+			}
 		}
-		if k := strings.IndexByte(recv, '<'); k > 0 {
-			recv = recv[:k]
-		}
-		return recv, name[i+2:]
+		return quals, leaf
 	}
 	if i := strings.IndexAny(name, "<("); i > 0 {
 		name = name[:i]
 	}
-	return "", name
+	return nil, name
 }
 
-// splitSymbolQuery accepts "Type::method", "Type.method", "(*Type).Method", or a bare name.
+// symbolParts returns (innermost receiver-or-"", leaf) for a symbol name, stripping generics: "(*Engine).Run" -> ("Engine","Run").
+func symbolParts(name string) (string, string) {
+	quals, leaf := symbolQualifiers(name)
+	if len(quals) == 0 {
+		return "", leaf
+	}
+	return quals[len(quals)-1], leaf
+}
+
+func symbolMatchesQuery(syms []SymbolInfo, s SymbolInfo, leaf string, quals []string) bool {
+	symQuals, sl := symbolQualifiers(s.Name)
+	if sl != leaf {
+		return false
+	}
+	for _, q := range quals {
+		matched := false
+		for _, sq := range symQuals {
+			if sq == q {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		for _, c := range syms {
+			_, cl := symbolParts(c.Name)
+			if containerKinds[c.Kind] && cl == q && c.StartLine <= s.StartLine && s.EndLine <= c.EndLine &&
+				!(c.StartLine == s.StartLine && c.EndLine == s.EndLine) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// splitSymbolQuery accepts "Ns::Type::method", "Type::method", "Type.method", "(*Type).Method", or a bare name.
 func splitSymbolQuery(q string) []string {
 	q = strings.TrimSpace(q)
 	if m := goRecvName.FindStringSubmatch(q); m != nil {
@@ -68,6 +114,11 @@ func splitSymbolQuery(q string) []string {
 	for _, p := range strings.Split(q, ".") {
 		if p = strings.TrimSpace(p); p != "" {
 			parts = append(parts, p)
+		}
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		if k := strings.IndexByte(parts[i], '<'); k > 0 {
+			parts[i] = parts[i][:k]
 		}
 	}
 	return parts
@@ -96,11 +147,11 @@ func innermostContainer(syms []SymbolInfo, s SymbolInfo) *SymbolInfo {
 	return best
 }
 
-// qualifiedName renders a name that resolveSymbol accepts back, e.g. "Editor::on_escape" or "Engine.Run".
+// qualifiedName renders a name that resolveSymbol accepts back, e.g. "Editor::on_escape", "asst::Controller::connect", or "Engine.Run".
 func qualifiedName(syms []SymbolInfo, s SymbolInfo, sep string) string {
-	recv, leaf := symbolParts(s.Name)
-	if recv != "" {
-		return recv + sep + leaf
+	quals, leaf := symbolQualifiers(s.Name)
+	if len(quals) > 0 {
+		return strings.Join(quals, sep) + sep + leaf
 	}
 	if c := innermostContainer(syms, s); c != nil {
 		_, cl := symbolParts(c.Name)
@@ -134,30 +185,7 @@ func resolveSymbol(syms []SymbolInfo, query, rel string) (SymbolInfo, error) {
 	sep := symbolSep(rel)
 	var hits []SymbolInfo
 	for _, s := range syms {
-		recv, sl := symbolParts(s.Name)
-		if sl != leaf {
-			continue
-		}
-		ok := true
-		for _, q := range quals {
-			if recv == q {
-				continue
-			}
-			found := false
-			for _, c := range syms {
-				_, cl := symbolParts(c.Name)
-				if containerKinds[c.Kind] && cl == q && c.StartLine <= s.StartLine && s.EndLine <= c.EndLine &&
-					!(c.StartLine == s.StartLine && c.EndLine == s.EndLine) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				ok = false
-				break
-			}
-		}
-		if ok {
+		if symbolMatchesQuery(syms, s, leaf, quals) {
 			hits = append(hits, s)
 		}
 	}
@@ -212,30 +240,7 @@ func resolveSymbolsForRead(syms []SymbolInfo, query, rel string) ([]SymbolInfo, 
 	sep := symbolSep(rel)
 	var hits []SymbolInfo
 	for _, s := range syms {
-		recv, sl := symbolParts(s.Name)
-		if sl != leaf {
-			continue
-		}
-		ok := true
-		for _, q := range quals {
-			if recv == q {
-				continue
-			}
-			found := false
-			for _, c := range syms {
-				_, cl := symbolParts(c.Name)
-				if containerKinds[c.Kind] && cl == q && c.StartLine <= s.StartLine && s.EndLine <= c.EndLine &&
-					!(c.StartLine == s.StartLine && c.EndLine == s.EndLine) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				ok = false
-				break
-			}
-		}
-		if ok {
+		if symbolMatchesQuery(syms, s, leaf, quals) {
 			hits = append(hits, s)
 		}
 	}
