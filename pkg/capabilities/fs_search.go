@@ -97,13 +97,27 @@ func (b *FSSearchBinder) readTextCore(cwd, targetPath string, opts map[string]an
 	}
 	info, err := os.Stat(absPath)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
-		if dedupRel, ok := policy.DedupRepeatedRelativePrefix(targetPath, 1); ok {
-			if dAbs, dErr := b.Policy.ResolveAndCheckRead(cwd, dedupRel); dErr == nil {
-				if dInfo, dStErr := os.Stat(dAbs); dStErr == nil {
-					absPath = dAbs
-					info = dInfo
-					err = nil
-				}
+		tryDedup := func(candidate string) bool {
+			dedupRel, ok := policy.DedupRepeatedRelativePrefix(candidate, 1)
+			if !ok {
+				return false
+			}
+			dAbs, dErr := b.Policy.ResolveAndCheckRead(cwd, dedupRel)
+			if dErr != nil {
+				return false
+			}
+			dInfo, dStErr := os.Stat(dAbs)
+			if dStErr != nil {
+				return false
+			}
+			absPath = dAbs
+			info = dInfo
+			err = nil
+			return true
+		}
+		if !tryDedup(targetPath) {
+			if rel := relDisplayPath(cwd, absPath); rel != targetPath && !filepath.IsAbs(rel) {
+				tryDedup(rel)
 			}
 		}
 	}

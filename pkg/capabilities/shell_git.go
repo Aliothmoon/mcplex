@@ -46,6 +46,7 @@ var allowedGitReadSubcommands = map[string]bool{
 	"diff-tree":    true,
 	"check-ignore": true,
 	"cat-file":     true,
+	"cherry":       true,
 }
 
 var shellStreamSeq atomic.Int64
@@ -909,6 +910,9 @@ func validateReadOnlyGitArgs(gitArgs []string) error {
 	for _, a := range rest {
 		if a == "--" {
 			break
+		}
+		if a == "|" {
+			return errors.New("git.query runs git directly without a shell; slice or filter the returned string in JS instead of piping '| ...'")
 		}
 		if a == "--no-index" ||
 			a == "--contents" || strings.HasPrefix(a, "--contents=") ||

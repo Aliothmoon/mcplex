@@ -185,3 +185,93 @@ return { undefErr, noArgErr };
 		t.Fatalf("expected signature hint for sh.run(), got %v", m["noArgErr"])
 	}
 }
+
+func TestAbsPathRepeatedRelativePrefixDedup(t *testing.T) {
+	dir := t.TempDir()
+	relDir := filepath.Join(dir, ".cache", "issue-logs", "local-123", "schedule")
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	realFile := filepath.Join(relDir, "trigger.log")
+	if err := os.WriteFile(realFile, []byte("trigger-ok\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	pol := policy.NewEngine(dir)
+	binders := []sandbox.Binder{
+		&FSSearchBinder{Policy: pol, Locks: NewFileLockTable()},
+	}
+
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:     dir,
+		Timeout: 10 * time.Second,
+		Code: `
+const outDir = path.join(process.cwd(), ".cache/issue-logs/local-123");
+const files = await search.glob("schedule/*.log", { path: outDir });
+const doubled = path.join(outDir, files[0]);
+const txt = await fs.read(doubled);
+return { file0: files[0], txt: txt.trim() };
+`,
+	}, binders...)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if m["txt"] != "trigger-ok" {
+		t.Fatalf("expected deduplicated read 'trigger-ok', got %#v", m)
+	}
+}
+
+func TestGitQueryCherryAndPipeHint(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v1\n"), 0o644)
+	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("add", "a.txt")
+	runGit("commit", "-q", "-m", "init")
+	runGit("checkout", "-q", "-b", "feat")
+	_ = os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v2\n"), 0o644)
+	runGit("add", "a.txt")
+	runGit("commit", "-q", "-m", "feat commit")
+
+	pol := policy.NewEngine(dir)
+	binders := []sandbox.Binder{
+		&ShellGitBinder{Policy: pol},
+	}
+
+	res, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Cwd:     dir,
+		Timeout: 10 * time.Second,
+		Code: `
+const cherryOut = (await git.query("cherry -v HEAD~1 HEAD")).trim();
+let pipeErr = "";
+try {
+  await git.query("tag --sort=-creatordate | head -n 15");
+} catch (e) {
+  pipeErr = e.name + ":" + e.message;
+}
+return { cherryOut, pipeErr };
+`,
+	}, binders...)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	m := res.Value.(map[string]any)
+	if !strings.Contains(m["cherryOut"].(string), "feat commit") {
+		t.Fatalf("expected git cherry -v to include 'feat commit', got %#v", m["cherryOut"])
+	}
+	if !strings.Contains(m["pipeErr"].(string), "without a shell") {
+		t.Fatalf("expected clear pipe diagnostic for git.query with '|', got %#v", m["pipeErr"])
+	}
+}
