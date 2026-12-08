@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,7 +287,7 @@ func (m *MCPBridge) Bind(env *sandbox.ExecutionEnv) error {
 			if err != nil {
 				return nil, err
 			}
-			if strings.HasPrefix(ref, "mcp.") || strings.Contains(ref, "/") {
+			if strings.HasPrefix(ref, "mcp.") || strings.ContainsAny(ref, "/:") {
 				trimmed := strings.TrimPrefix(ref, "mcp.")
 				return m.CallExternalTool(ctx, env.Cwd, trimmed, callArgs)
 			}
@@ -331,12 +332,7 @@ func (m *MCPBridge) CallExternalTool(ctx context.Context, cwd, rawRef string, ca
 		}
 	}
 
-	callTimeout := resolveMCPServerTimeout(cfg.TimeoutSec)
-	if reqDur, ok := extractMCPCallTimeout(callArgs); ok {
-		if need := clampShellTimeout(reqDur + 3*time.Second); need > callTimeout {
-			callTimeout = need
-		}
-	}
+	callTimeout := effectiveMCPCallTimeout(ctx, cfg.TimeoutSec, callArgs)
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
@@ -350,7 +346,7 @@ func (m *MCPBridge) CallExternalTool(ctx context.Context, cwd, rawRef string, ca
 	if cfg.Command == "" {
 		return nil, fmt.Errorf("MCP server '%s' has neither 'command' nor 'serverUrl'", serverName)
 	}
-	return m.callStdioServer(callCtx, serverName, cfg, exactTool, callArgs)
+	return m.callStdioServer(callCtx, serverName, cwd, cfg, exactTool, callArgs)
 }
 
 func extractMCPCallTimeout(callArgs map[string]any) (time.Duration, bool) {
@@ -504,7 +500,7 @@ func (m *MCPBridge) discoverServerTools(ctx context.Context, serverName string, 
 	if endpoint != "" {
 		raw, err = m.httpRPC(listCtx, serverName, endpoint, cfg.Headers, "tools/list", map[string]any{})
 	} else if cfg.Command != "" {
-		client, cErr := m.getOrStartStdio(serverName, cfg)
+		client, cErr := m.getOrStartStdioInDir(serverName, m.WorkspaceDir, cfg)
 		if cErr != nil {
 			return nil
 		}
@@ -535,6 +531,29 @@ func resolveMCPServerTimeout(timeoutSec int) time.Duration {
 		return 300 * time.Second
 	}
 	return d
+}
+
+// effectiveMCPCallTimeout respects explicit per-server config, per-call timeout arguments, and
+// (when no per-server timeoutSec is configured) an explicit longer outer ctx.Deadline() so callers
+// passing timeoutMs=60000..120000 to exec are not prematurely cut off at 25s.
+func effectiveMCPCallTimeout(ctx context.Context, cfgTimeoutSec int, callArgs map[string]any) time.Duration {
+	callTimeout := resolveMCPServerTimeout(cfgTimeoutSec)
+	if reqDur, ok := extractMCPCallTimeout(callArgs); ok {
+		if need := clampShellTimeout(reqDur + 3*time.Second); need > callTimeout {
+			callTimeout = need
+		}
+	}
+	if cfgTimeoutSec <= 0 && ctx != nil {
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			if rem := time.Until(dl); rem > callTimeout {
+				if rem > 300*time.Second {
+					rem = 300 * time.Second
+				}
+				callTimeout = rem
+			}
+		}
+	}
+	return callTimeout
 }
 
 func decodeMCPToolsList(serverName string, raw []byte) []ToolDescriptor {
@@ -1050,7 +1069,84 @@ func (m *MCPBridge) callStreamableHTTP(ctx context.Context, serverName, endpoint
 	return decodeMCPCallResponse(serverName, toolName, respBytes)
 }
 
+type mcpRoot struct {
+	URI  string `json:"uri"`
+	Name string `json:"name,omitempty"`
+}
+
+func pathToFileURI(dir string) string {
+	abs := filepath.Clean(strings.TrimSpace(dir))
+	if abs == "" {
+		return ""
+	}
+	if a, err := filepath.Abs(abs); err == nil {
+		abs = filepath.Clean(a)
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return (&url.URL{Scheme: "file", Path: slash}).String()
+}
+
+func (m *MCPBridge) effectiveStdioDirAndRoots(cwd string, cfg externalServerCfg) (string, []mcpRoot) {
+	var dirs []string
+	seen := map[string]bool{}
+	addDir := func(raw string) {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			return
+		}
+		if a, err := filepath.Abs(d); err == nil {
+			d = filepath.Clean(a)
+		} else {
+			d = filepath.Clean(d)
+		}
+		info, err := os.Stat(d)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(d))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		dirs = append(dirs, d)
+	}
+
+	if cfg.Cwd != "" {
+		addDir(cfg.Cwd)
+	}
+	addDir(cwd)
+	addDir(m.WorkspaceDir)
+	for _, wd := range m.WorkspaceDirs {
+		addDir(wd)
+	}
+
+	defaultDir := ""
+	if cfg.Cwd != "" {
+		defaultDir = cfg.Cwd
+	} else if len(dirs) > 0 {
+		defaultDir = dirs[0]
+	}
+
+	roots := make([]mcpRoot, 0, len(dirs))
+	for _, d := range dirs {
+		if uri := pathToFileURI(d); uri != "" {
+			roots = append(roots, mcpRoot{
+				URI:  uri,
+				Name: filepath.Base(d),
+			})
+		}
+	}
+	return defaultDir, roots
+}
+
 func (m *MCPBridge) getOrStartStdio(serverName string, cfg externalServerCfg) (*stdioClient, error) {
+	return m.getOrStartStdioInDir(serverName, m.WorkspaceDir, cfg)
+}
+
+func (m *MCPBridge) getOrStartStdioInDir(serverName, cwd string, cfg externalServerCfg) (*stdioClient, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1074,7 +1170,8 @@ func (m *MCPBridge) getOrStartStdio(serverName string, cfg externalServerCfg) (*
 	if c := slot.client.Load(); c != nil && !c.closed.Load() {
 		return c, nil
 	}
-	spawned, err := startStdioClient(cfg)
+	defaultDir, roots := m.effectiveStdioDirAndRoots(cwd, cfg)
+	spawned, err := startStdioClient(cfg, defaultDir, roots)
 	if err != nil {
 		return nil, fmt.Errorf("failed starting MCP server '%s': %w", serverName, err)
 	}
@@ -1090,8 +1187,8 @@ func (m *MCPBridge) getOrStartStdio(serverName string, cfg externalServerCfg) (*
 	return spawned, nil
 }
 
-func (m *MCPBridge) callStdioServer(ctx context.Context, serverName string, cfg externalServerCfg, toolName string, callArgs map[string]any) (any, error) {
-	client, err := m.getOrStartStdio(serverName, cfg)
+func (m *MCPBridge) callStdioServer(ctx context.Context, serverName, cwd string, cfg externalServerCfg, toolName string, callArgs map[string]any) (any, error) {
+	client, err := m.getOrStartStdioInDir(serverName, cwd, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,6 +1200,7 @@ type stdioClient struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	stderrBuf *limitedSyncBuffer
+	roots     []mcpRoot
 	mu        sync.Mutex
 	pending   map[int64]chan []byte
 	pendingMu sync.Mutex
@@ -1111,10 +1209,12 @@ type stdioClient struct {
 	closeOnce sync.Once
 }
 
-func startStdioClient(cfg externalServerCfg) (*stdioClient, error) {
+func startStdioClient(cfg externalServerCfg, defaultDir string, roots []mcpRoot) (*stdioClient, error) {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
+	} else if defaultDir != "" {
+		cmd.Dir = defaultDir
 	}
 	if len(cfg.Env) > 0 {
 		env := os.Environ()
@@ -1145,15 +1245,20 @@ func startStdioClient(cfg externalServerCfg) (*stdioClient, error) {
 		stdin:     stdin,
 		stdout:    stdout,
 		stderrBuf: stderrBuf,
+		roots:     append([]mcpRoot(nil), roots...),
 		pending:   map[int64]chan []byte{},
 	}
 	go c.readLoop(stdout)
 
+	caps := map[string]any{}
+	if len(c.roots) > 0 {
+		caps["roots"] = map[string]any{"listChanged": false}
+	}
 	initCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err = c.sendRPC(initCtx, "initialize", map[string]any{
 		"protocolVersion": "2025-03-26",
-		"capabilities":    map[string]any{},
+		"capabilities":    caps,
 		"clientInfo":      map[string]any{"name": "mcplex-bridge", "version": version.Version},
 	})
 	if err != nil {
@@ -1167,6 +1272,47 @@ func startStdioClient(cfg externalServerCfg) (*stdioClient, error) {
 	return c, nil
 }
 
+func (c *stdioClient) handleServerRequest(rawID json.RawMessage, method string) {
+	if c.closed.Load() {
+		return
+	}
+	var payload map[string]any
+	switch method {
+	case "roots/list":
+		roots := c.roots
+		if roots == nil {
+			roots = []mcpRoot{}
+		}
+		payload = map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rawID,
+			"result":  map[string]any{"roots": roots},
+		}
+	case "ping":
+		payload = map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rawID,
+			"result":  map[string]any{},
+		}
+	default:
+		payload = map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rawID,
+			"error": map[string]any{
+				"code":    -32601,
+				"message": "Method not found: " + method,
+			},
+		}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = c.writeLineWithTimeout(ctx, raw)
+}
+
 func (c *stdioClient) readLoop(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -1176,20 +1322,30 @@ func (c *stdioClient) readLoop(r io.Reader) {
 			continue
 		}
 		var env struct {
-			ID     *int64 `json:"id"`
-			Method string `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
 		}
-		if json.Unmarshal(line, &env) == nil && env.ID != nil && env.Method == "" {
-			cp := make([]byte, len(line))
-			copy(cp, line)
-			c.pendingMu.Lock()
-			if ch, ok := c.pending[*env.ID]; ok {
-				delete(c.pending, *env.ID)
-				ch <- cp
-				close(ch)
-			}
-			c.pendingMu.Unlock()
+		if json.Unmarshal(line, &env) != nil || len(bytes.TrimSpace(env.ID)) == 0 {
+			continue
 		}
+		if env.Method != "" {
+			idCopy := append(json.RawMessage(nil), bytes.TrimSpace(env.ID)...)
+			go c.handleServerRequest(idCopy, env.Method)
+			continue
+		}
+		var numID int64
+		if json.Unmarshal(env.ID, &numID) != nil {
+			continue
+		}
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		c.pendingMu.Lock()
+		if ch, ok := c.pending[numID]; ok {
+			delete(c.pending, numID)
+			ch <- cp
+			close(ch)
+		}
+		c.pendingMu.Unlock()
 	}
 	scanErr := scanner.Err()
 
@@ -1580,13 +1736,12 @@ func parseMCPRefAndArgs(args []any) (string, map[string]any, error) {
 
 func splitServerTool(raw string) (string, string, error) {
 	s := strings.TrimSpace(strings.TrimPrefix(raw, "mcp."))
-	if idx := strings.IndexByte(s, '/'); idx > 0 && idx < len(s)-1 {
-		return s[:idx], s[idx+1:], nil
+	for _, sep := range []byte{'/', ':', '.'} {
+		if idx := strings.IndexByte(s, sep); idx > 0 && idx < len(s)-1 {
+			return s[:idx], s[idx+1:], nil
+		}
 	}
-	if idx := strings.IndexByte(s, '.'); idx > 0 && idx < len(s)-1 {
-		return s[:idx], s[idx+1:], nil
-	}
-	return "", "", fmt.Errorf("invalid MCP ref '%s': expected '<server>/<tool>' or 'mcp.<server>.<tool>'", raw)
+	return "", "", fmt.Errorf("invalid MCP ref '%s': expected '<server>/<tool>', '<server>:<tool>', or 'mcp.<server>.<tool>'", raw)
 }
 
 func resolveServerEntry(cfgs map[string]externalServerCfg, hint string) (string, externalServerCfg, bool) {
@@ -1611,6 +1766,7 @@ func sanitizeIdentifier(s string) string {
 func normalizeRefLookup(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.ReplaceAll(s, "/", ".")
+	s = strings.ReplaceAll(s, ":", ".")
 	s = strings.ReplaceAll(s, "-", "_")
 	return s
 }
