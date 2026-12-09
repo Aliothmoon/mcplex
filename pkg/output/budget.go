@@ -125,6 +125,33 @@ func TruncateWithByteNotice(s string, maxBytes int) string {
 	if nl := strings.LastIndexByte(slice, '\n'); nl > int(float64(cutoff)*0.6) {
 		slice = slice[:nl]
 	}
+	if closing := OpenFenceClosing(slice); closing != "" && maxBytes >= 128 {
+		fenceSuffix := "\n" + closing
+		needed := len(slice) + len(fenceSuffix) + len(maxNotice)
+		if needed > maxBytes {
+			shrink := maxBytes - len(fenceSuffix) - len(maxNotice)
+			if shrink > 0 {
+				slice = SliceUTF8Bytes(slice, shrink)
+				if nl := strings.LastIndexByte(slice, '\n'); nl > int(float64(shrink)*0.6) {
+					slice = slice[:nl]
+				}
+				closing = OpenFenceClosing(slice)
+				if closing != "" {
+					fenceSuffix = "\n" + closing
+				} else {
+					fenceSuffix = ""
+				}
+			} else {
+				fenceSuffix = ""
+			}
+		}
+		if fenceSuffix != "" {
+			res := fmt.Sprintf("%s%s\n... [truncated: showed %d of %d bytes]", slice, fenceSuffix, len(slice), total)
+			if len(res) <= maxBytes {
+				return res
+			}
+		}
+	}
 	res := fmt.Sprintf("%s\n... [truncated: showed %d of %d bytes]", slice, len(slice), total)
 	if len(res) <= maxBytes {
 		return res
@@ -157,7 +184,16 @@ func TruncateHeadTailBytes(s string, maxBytes int, hint string) string {
 		tail = tail[nl+1:]
 	}
 	omitted := len(s) - len(head) - len(tail)
+	// Only close an open fence on head when tail does NOT already close it; otherwise the
+	// single fence spans cleanly across the omission marker and leaves trailing text outside.
 	joined := fmt.Sprintf("%s\n... [omitted %d bytes%s] ...\n%s", head, omitted, hint, tail)
+	if tailClose := OpenFenceClosing(joined); tailClose != "" {
+		if len(joined)+1+len(tailClose) <= maxBytes {
+			joined += "\n" + tailClose
+		} else {
+			return TruncateWithByteNotice(joined, maxBytes)
+		}
+	}
 	if len(joined) <= maxBytes {
 		return joined
 	}

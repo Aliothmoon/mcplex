@@ -1379,6 +1379,9 @@ func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, 
 			} else {
 				sections[0], _ = spillHeader(res, spillKey, stdout)
 				avail = maxOutBytes - len(sections[0]) - 24
+				if avail < 800 {
+					avail = 800
+				}
 				sections = append(sections, pagedPreview(stdout, avail, spillKey))
 			}
 		}
@@ -1549,6 +1552,9 @@ func spillHeader(res *sandbox.ExecResult, key string, payload any) (string, stri
 	if top := largestResults(res.Traces, 3, 2048); top != "" {
 		header += "\nLargest results: " + top
 	}
+	if digest := output.SpillDigest(payload, 900); digest != "" {
+		header += "\n" + digest
+	}
 	return header, fmt.Sprintf("; full value: state.get('%s')", key)
 }
 
@@ -1583,5 +1589,9 @@ func pagedPreview(text string, avail int, key string) string {
 		size = (avail - 200) / 1000 * 1000
 	}
 	pages := output.Paginate(text, size)
-	return pages[0].Text + "\n" + output.PageFooter(pages[0], 1, len(pages), pages[len(pages)-1].LastLine, size, key)
+	pageText := pages[0].Text
+	if closing := output.OpenFenceClosing(pageText); closing != "" {
+		pageText += "\n" + closing
+	}
+	return pageText + "\n" + output.PageFooter(pages[0], 1, len(pages), pages[len(pages)-1].LastLine, size, key)
 }
