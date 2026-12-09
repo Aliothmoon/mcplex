@@ -16,7 +16,7 @@
   2. `exec` 工具描述自带精简 API 速查（即使宿主忽略 `instructions` 和 `resources` 也能一把写对）
   3. 按需检索的 `docs` MCP 工具（无参查目录、`docs({ topic })` 查精确签名与示例、`docs({ query })` 关键词检索）
   4. `mcplex://skill` MCP Resource（`resources/list` + `resources/read`）及 `mcplex skill` 命令
-- **并发安全 & 零落盘溢出**：超长输出自动存入进程内独立内存池（`__result_N`），按行分页并通过 `state.page('__result_N', 2)` 绑定键翻页，并发不串数据。
+- **并发安全 & 零落盘溢出**：超长输出自动存入进程内独立内存池（`__result_N`），提供 CommonMark 代码围栏安全截断、结构化 `SpillDigest` 摘要与绑定键整行分页（`state.page('__result_N', 2)`）；同工作区多并发子智能体可通过 `state.ns("<role>")` 或 `exec` 的 `namespace` 参数隔离持久化状态键。
 - **单核复用（Go Module `pkg/`）**：下游宿主插件（如 [`agy-ptc`](https://github.com/aliothmoon/agy-ptc)）直接通过 `go.mod` 引用 `github.com/aliothmoon/mcplex/pkg/...`，全生态只维护一套 Core。
 
 ---
@@ -58,7 +58,7 @@ mcplex serve \
 - 实时事件流：`GET http://127.0.0.1:8787/events`（SSE）与 `GET http://127.0.0.1:8787/api/events`
 
 ### 3. 交互式实时 TUI（`--ui` / `mcplex ui`）
-开启 GrokNight 暗色交互终端，实时查看带颜色行内高亮的 CRUD Diff、`shell`/`task` 流式日志输出，并支持鼠标点击与 `less` 风格悬浮弹窗全文检索：
+开启 GrokNight 暗色交互终端，实时查看带颜色行内高亮的 CRUD Diff、实时 `turns saved` 回合节省计数、`shell`/`task` 流式日志输出，并支持鼠标点击与 `less` 风格悬浮弹窗全文检索：
 ```bash
 # 一键启动 HTTP 服务并进入交互式 TUI（默认监听 127.0.0.1:8787）
 mcplex serve --ui --cwd /path/to/workspace
@@ -116,15 +116,15 @@ MCPLEX_TOKEN="<你的 --token>" node check.mjs https://mcp.example.com
 
 | 命名空间 | 核心能力 |
 | :--- | :--- |
-| `fs` | `read`（行范围/`tail`）、`cat`（并行）、`write`（保留换行符）、`exists`（同步）、`bytes`（`<=2MB`）、`hash`（流式 `sha256`/`sha512`/`sha1`/`md5`，支持任意大文件）、`stat`、`list`、`tree`、`mkdir`、`rm`、`rename`、`cp` |
-| `search` | `rg`（ripgrep + Go 回退，支持 `filesOnly`/`count`/`contextLines` 及无效正则 `BadArgs` 转义提示）、`glob`（支持 `**` 与 `{a,b}`） |
-| `ast` | `outline`、`outlines`、`read`（`Type::method`）、`enclosingSymbol`（支持 Go `go/parser`、TS/JS、Python、Rust、C/C++、Java、Kotlin、Markdown） |
+| `fs` | `read`（行范围/`tail`、`.gz`、UTF-16 BOM 及 Windows GBK/GB18030/Shift-JIS 自动回退解码）、`cat`（并行）、`write`（保留换行符）、`exists`（同步）、`bytes`（`<=2MB`）、`hash`（流式 `sha256`/`sha512`/`sha1`/`md5`，支持任意大文件）、`stat`、`list`、`tree`、`mkdir`、`rm`、`rename`、`cp` |
+| `search` | `rg`（ripgrep + Go 回退及非 UTF-8 自动解码，支持 `filesOnly`/`count`/`contextLines` 及无效正则 `BadArgs` 转义提示）、`glob`（支持 `**` 与 `{a,b}`） |
+| `ast` | `outline`、`outlines`、`read`（`Type::method`）、`enclosingSymbol`、`search`（基于有界 LRU 大纲缓存的跨文件符号检索，支持 Go `go/parser`、TS/JS、Python、Rust、C/C++、Java、Kotlin、C#、Markdown） |
 | `edit` & `tx` | 原子多文件替换（`symbol` 作用域自动兼容前置 doc comment 与属性/装饰器）+ 内存快照事务 `tx.begin()`（`edit`/`write`/`rm`/`rename`/`verify`/`diff`/`commit`/自动回滚） |
 | `git` | 只读 `status`、`diff`、`log`、`show`、`blame`、`query` |
 | `sh` | 策略受控的 `exec`、`run`（无 shell 引号问题）、`checks`（并发校验池，返回 `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`） |
 | `tasks` | 沙箱内后台任务与常驻进程联动：`spawn`、`list`、`status`、`logs`、`wait`（支持 `expect` 正则）、`input`、`kill`、`killAll` |
 | `workspaces` | 多工作区注册表：`primary`、`paths`、`list()`、`get(name)`、`path(name, ...rel)`；全能力支持 `{ workspace }` / `{ workspaces: [...] \| "all" }` 与 `@alias/rel` 寻址（支持 `:ro` 只读挂载） |
-| `state` | 同步 `get`/`set`/`delete`/`keys`/`clear` 及键绑定分页 `page(key, n, size?)` |
+| `state` | 同步 `get`/`set`/`delete`/`keys`/`clear`、隔离命名空间句柄 `ns(name)`（及 `exec` 的 `namespace`/`sessionKey` 入参；单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区上限 `8 MiB`）及围栏安全键绑定分页 `page(key, n, size?)` |
 | `tools` & `mcp` | 内置能力目录 + 下游 MCP 服务器主动 `tools/list` 发现与 stdio/HTTP 代理调用（`mcp.<server>.<tool>(args)`） |
 
 ### 多工作区支持（`--workspace` / `-w` 与 MCP `roots`）
@@ -138,4 +138,13 @@ mcplex serve -w app=/path/to/app -w core=/path/to/core -w docs=/path/to/docs:ro 
 - **MCP `roots` 联动**：自动解析 `initialize.workspaceFolders`，在 stdio 下支持双向 `roots/list` 查询及 `notifications/roots/list_changed` 热更新。
 - **安全默认值**：`search.rg` / `search.glob` 默认仅搜索主工作区，按需传 `{ workspace }`、`{ workspaces: [...] | "all" }` 或 `@alias/rel` 跨仓；`:ro` 只读工作区所有写操作一律拒绝并返回 `Denied`。
 
-随时运行 `mcplex skill` 查看完整内置 Skill 文档。
+### 本地统计与健康诊断（`mcplex stats` / `mcplex doctor`）
+
+```bash
+mcplex stats --since 7d      # 查看回合节省、未捕获错误与已捕获探查（partial_op_error）分离统计及热点能力
+mcplex stats --since 30d --json
+mcplex doctor                # 检查运行时环境、rg/git 可用性与沙箱自检
+mcplex skill                 # 打印完整内置 Skill 文档
+```
+
+- 错误分类器会将 JS `TypeError` 细分为 `null_deref`、`script_type_error` 与 `unknown_method_or_type`；`Promise.all` 兄弟取消会标记为 `status: "canceled"`（`kind: "Canceled"`）且不计入失败次数；各能力错误样例按最高频次选取（同频次取最近一条）。

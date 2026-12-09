@@ -16,7 +16,7 @@ Give **any MCP-only runtime** (Claude Desktop/Code, Cursor, Codex, Windsurf, Cli
   2. Self-describing `exec` tool description (works even in minimal clients that ignore `instructions`/`resources`)
   3. On-demand `docs` MCP tool (`docs()` index, `docs({ topic })`, `docs({ query })`) for exact namespace signatures & recipes
   4. `mcplex://skill` MCP Resource (`resources/list` + `resources/read`) & `mcplex skill` CLI command
-- **Concurrent-safe & zero disk spills**: Oversized outputs auto-spill to a process-local memory pool (`__result_N`) and paginate cleanly at line boundaries via `state.page('__result_N', 2)`.
+- **Concurrent-safe & zero disk spills**: Oversized outputs auto-spill to a process-local memory pool (`__result_N`) with CommonMark fence-safe truncation, a structural `SpillDigest`, and line-aligned paging via `state.page('__result_N', 2)`. Concurrent subagents/workers sharing one workspace isolate persistent keys via `state.ns("<role>")` or the `exec` `namespace` parameter.
 - **Embeddable Go Core (`pkg/`)**: Downstream host plugins (such as [`agy-ptc`](https://github.com/aliothmoon/agy-ptc)) import `github.com/aliothmoon/mcplex/pkg/...` directly so there is only ONE core to maintain.
 
 ---
@@ -58,7 +58,7 @@ mcplex serve \
 - Live event stream: `GET http://127.0.0.1:8787/events` (SSE) and `GET http://127.0.0.1:8787/api/events`
 
 ### 3. Interactive Live TUI (`--ui` / `mcplex ui`)
-Launch the GrokNight dark interactive console to watch live colorized CRUD diffs, real-time streaming shell/task output, and inspect full files in a floating `less`-style search modal:
+Launch the GrokNight dark interactive console to watch live colorized CRUD diffs, a live `turns saved` counter, real-time streaming shell/task output, and inspect full files in a floating `less`-style search modal:
 ```bash
 # Start HTTP server + embedded interactive TUI (defaults to 127.0.0.1:8787)
 mcplex serve --ui --cwd /path/to/workspace
@@ -116,15 +116,15 @@ By default, `mcplex serve` runs with `--tools all` and exposes **5 orthogonal to
 
 | Namespace | Capabilities |
 | :--- | :--- |
-| `fs` | `read` (range/`tail`), `cat` (parallel), `write` (EOL-preserving), `exists` (sync), `bytes` (`<=2MB`), `hash` (streaming `sha256`/`sha512`/`sha1`/`md5` for any file size), `stat`, `list`, `tree`, `mkdir`, `rm`, `rename`, `cp` |
-| `search` | `rg` (ripgrep + Go fallback, `filesOnly`, `count`, `contextLines`, `BadArgs` regex hints), `glob` (with `**` & `{a,b}`) |
-| `ast` | `outline`, `outlines`, `read` (`Type::method`), `enclosingSymbol` (Go `go/parser`, TS/JS, Python, Rust, C/C++, Java, Kotlin, Markdown) |
+| `fs` | `read` (range/`tail`, `.gz`, UTF-16 BOM, and Windows GBK/GB18030/Shift-JIS fallback), `cat` (parallel), `write` (EOL-preserving), `exists` (sync), `bytes` (`<=2MB`), `hash` (streaming `sha256`/`sha512`/`sha1`/`md5` for any file size), `stat`, `list`, `tree`, `mkdir`, `rm`, `rename`, `cp` |
+| `search` | `rg` (ripgrep + Go fallback with non-UTF-8 decoding, `filesOnly`, `count`, `contextLines`, `BadArgs` regex hints), `glob` (with `**` & `{a,b}`) |
+| `ast` | `outline`, `outlines`, `read` (`Type::method`), `enclosingSymbol`, `search` (cross-file cached symbol search backed by a bounded LRU outline cache across Go `go/parser`, TS/JS, Python, Rust, C/C++, Java, Kotlin, C#, Markdown) |
 | `edit` & `tx` | Atomic multi-file/multi-hunk edits (doc-comment-aware `symbol` scoping, CRLF preservation) + in-memory snapshot `tx.begin()` (`edit`, `write`, `rm`, `rename`, `verify`, `diff`, `commit`, auto-rollback) |
 | `git` | Read-only `status`, `diff`, `log`, `show`, `blame`, `query` |
 | `sh` | Policy-checked `exec`, `run` (no shell quoting), `checks` (concurrent check pool returning `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`) |
 | `tasks` | Background task & daemon orchestration from inside scripts: `spawn`, `list`, `status`, `logs`, `wait` (`expect` regex), `input`, `kill`, `killAll` |
 | `workspaces` | Multi-workspace registry: `primary`, `paths`, `list()`, `get(name)`, `path(name, ...rel)`; pass `{ workspace }` / `{ workspaces: [...] \| "all" }` or `@alias/rel` across `fs`/`search`/`ast`/`edit`/`tx`/`git`/`sh`/`tasks` (supports `:ro` read-only mounts) |
-| `state` | Sync `get`, `set`, `delete`, `keys`, `clear`, and key-bound `page(key, n, size?)` |
+| `state` | Sync `get`, `set`, `delete`, `keys`, `clear`, isolated `ns(name)` handles (plus `exec` `namespace` / `sessionKey` param; `2,228,224 B` / `~2.1 MiB` per key, `8 MiB` workspace cap), and fence-safe key-bound `page(key, n, size?)` |
 | `tools` & `mcp` | Built-in + active live `tools/list` discovery and pooled stdio/HTTP proxy for downstream MCP servers (`mcp.<server>.<tool>(args)`) |
 
 ### Multi-Workspace Support (`--workspace` / `-w` & MCP `roots`)
@@ -138,4 +138,13 @@ mcplex serve -w app=/path/to/app -w core=/path/to/core -w docs=/path/to/docs:ro 
 - **MCP `roots`**: automatically ingests `initialize.workspaceFolders`, queries stdio `roots/list`, and updates live on `notifications/roots/list_changed`.
 - **Safe defaults**: `search.rg` / `search.glob` stay scoped to the primary workspace unless `{ workspace }`, `{ workspaces: [...] | "all" }`, or `@alias/rel` is passed; writes to `:ro` workspaces are rejected with `Denied`.
 
-Print the complete embedded Skill guide anytime with `mcplex skill`.
+### Diagnostics & Local Audit Stats (`mcplex stats` / `mcplex doctor`)
+
+```bash
+mcplex stats --since 7d      # Turns saved, uncaught vs caught (partial_op_error) breakdown, top capability hotspots
+mcplex stats --since 30d --json
+mcplex doctor                # Check runtime health, rg/git availability, and sandbox execution
+mcplex skill                 # Print the complete embedded Skill guide
+```
+
+- Audit classification splits JS `TypeError` into `null_deref`, `script_type_error`, and `unknown_method_or_type`; `Promise.all` sibling cancellations are recorded as `status: "canceled"` (`kind: "Canceled"`) and excluded from failure counts; capability samples pick the most frequent error message (tie-broken by most recent).
