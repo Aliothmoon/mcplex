@@ -203,3 +203,75 @@ func asPolicyError(err error, out **PolicyError) bool {
 	}
 	return ok
 }
+
+func TestRecursiveDeleteGuardNoFalsePositivesAndStillBlocksTruePositives(t *testing.T) {
+	eng, _, _ := isolatedEngine(t)
+
+	// True positives: every real recursive+force delete form must still require approval,
+	// including when preceded by a benign variable assignment on the same line.
+	mustAsk := []string{
+		`rm -rf /tmp/x`,
+		`rm -fr /tmp/x`,
+		`rm -Rf /tmp/x`,
+		`rm -fRv /tmp/x`,
+		`rm -irf /tmp/x`,
+		`rm -drf /tmp/x`,
+		`rm -r -f /tmp/x`,
+		`rm -f -r /tmp/x`,
+		`rm -r /tmp/x -f`,
+		`rm /tmp/x -rf`,
+		`rm --recursive --force /tmp/x`,
+		`rm --force -r /tmp/x`,
+		`rm -Recurse -Force node_modules`,
+		`rm -Force -Recurse node_modules`,
+		`rm -r -fo .\dist`,
+		`/bin/rm -rf /tmp/x`,
+		`C:\msys64\usr\bin\rm.exe -rf /tmp/x`,
+		`"rm" -rf /tmp/x`,
+		`ssh host "rm -rf /var/www"`,
+		`sh -c 'rm -rf /tmp/x'`,
+		`python -c "rm = os.system('rm -rf /tmp/x')"`,
+		`python -c "x = ($rm, os.system('rm -rf /tmp/x'))"`,
+		`Remove-Item -Recurse -Force C:\work`,
+		`Remove-Item (Join-Path $a $b) -Recurse -Force`,
+		`Remove-Item -Path .\dist -Force -Recurse`,
+		`ri -r -fo .\dist`,
+		`del -rec -for .\dist`,
+		`rd /s /q build`,
+		`rd /s/q build`,
+		`del /f /s /q *.obj`,
+		`cmd /c "rd /s /q build"`,
+		`find . -name '*.tmp' -delete`,
+	}
+	for _, cmd := range mustAsk {
+		if err := eng.CheckCommand(cmd); !IsApprovalRequired(err) {
+			t.Errorf("expected APPROVAL_REQUIRED for %q, got: %v", cmd, err)
+		}
+	}
+
+	// False positives: variable references/assignments ($rm, rm =), PowerShell/Go/CLI long flags
+	// containing 'r'/'f' (like -FilterHashtable, -ForegroundColor, -Format, -ErrorAction, -cpuprofile),
+	// and hyphenated non-delete flags must NOT trigger recursive delete.
+	allowed := []string{
+		`pwsh -NoProfile -Command "$rm = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Microsoft-Windows-RestartManager'} -ErrorAction SilentlyContinue"`,
+		`python -c "import subprocess; rm = subprocess.run(['pwsh', '-NoProfile', '-Command', 'Get-WinEvent -FilterHashtable @{LogName=\"System\"} -ErrorAction SilentlyContinue'])"`,
+		`python -c "import subprocess; rm = subprocess.run(['pwsh', '-NoProfile', '-Command', 'Get-ChildItem -Recurse -Force C:\\logs'])"`,
+		`pwsh -NoProfile -Command "$rm = Get-ChildItem -Recurse -Force C:\\logs"`,
+		`pwsh -NoProfile -Command "Write-Host 'RestartManager (RM) summary' -ForegroundColor Cyan"`,
+		`pwsh -NoProfile -Command "Write-Host 'del record' -Recurse -ForegroundColor Red"`,
+		`pwsh -NoProfile -Command "Write-Host 'ri check' -Record -Format json"`,
+		`pwsh -NoProfile -Command "$ri = Get-ChildItem -Recurse -Force; $rd = 'foo /s'"`,
+		`go test -run "RM test" -cpuprofile cpu.out`,
+		`git commit -m "rm old -format flag"`,
+		`ffmpeg -i in.mp4 -metadata title="rm clip" -framerate 30 out.mp4`,
+		`echo "rm mode" -for-each -rec-dir`,
+		`echo "del /s/foo"`,
+		`echo "find . -delete-later"`,
+		`python -c "rm = 1; del_flag = '-rf'; print(rm, del_flag)"`,
+	}
+	for _, cmd := range allowed {
+		if err := eng.CheckCommand(cmd); err != nil {
+			t.Errorf("expected %q to be allowed, got: %v", cmd, err)
+		}
+	}
+}

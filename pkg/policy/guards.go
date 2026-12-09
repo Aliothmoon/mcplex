@@ -30,6 +30,31 @@ type commandRule struct {
 // seg matches characters inside one shell segment (stops at separators and newlines).
 const seg = `[^\n;&|]`
 
+// delVerbPrefix anchors delete commands to start-of-string or a shell/quote/path delimiter so
+// variable references (`$rm`, `@rm`, `%rm`), dotted attributes (`obj.rm`), and hyphenated tokens
+// (`foo-rm`) do not match as delete commands.
+const delVerbPrefix = `(?:^|[\s"'` + "`" + `;&|(/\\])`
+
+// delMidArgs skips optional non-assignment arguments between a delete verb and its flags while
+// rejecting assignment/key syntax (`rm = ...`, `rm := ...`, `rm : ...`, `rm, ...`) immediately
+// after the verb so variable assignments never false-positive or swallow a later inner `rm -rf`.
+const delMidArgs = `(?:[^\s=:,\n;&|]` + seg + `*\s)?`
+
+// POSIX GNU/BSD `rm` short-option letters are `[dfiIrRvxPW]`. Restricting short-option clusters to
+// this set (plus exact GNU `--recursive`/`--force` and PowerShell `-Recurse`/`-Force` prefixes)
+// prevents single-dash long flags such as PowerShell `-FilterHashtable`, `-ForegroundColor`,
+// `-Format`, `-Confirm`, `-ErrorAction`, `-ProviderName`, or Go `-cpuprofile` from matching `-rf`.
+const (
+	rmShortChars = `[dfirvxpw]`
+	psRecFlag    = `-r(?:e(?:c(?:u(?:r(?:s(?:e|ive)?)?)?)?)?)?`
+	psForceFlag  = `-f(?:o(?:r(?:c(?:e)?)?)?)?`
+	rmBothShort  = `-` + rmShortChars + `*(?:r` + rmShortChars + `*f|f` + rmShortChars + `*r)` + rmShortChars + `*`
+	rmRecFlag    = `(?:--recursive|-` + rmShortChars + `*r` + rmShortChars + `*|` + psRecFlag + `)`
+	rmForceFlag  = `(?:--force|-` + rmShortChars + `*f` + rmShortChars + `*|` + psForceFlag + `)`
+	psRecOrLong  = `(?:--recursive|` + psRecFlag + `)`
+	psForceOrLng = `(?:--force|` + psForceFlag + `)`
+)
+
 // gitPrefix anchors a rule to the git SUBCOMMAND position, skipping global options such as
 // `-C <path>`, `-c k=v`, `--git-dir <dir>`, `--no-pager`, so `git log --grep="push"` never matches `push`.
 const gitPrefix = `(?i:\bgit(?:\.exe)?)(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[a-zA-Z][a-zA-Z-]*(?:[= ](?:"[^"]*"|'[^']*'|\S+))?|-[a-zA-Z]))*\s+`
@@ -54,13 +79,15 @@ var (
 var rawCommandRules = []commandRule{
 	// --- common: recursive + force deletion (any flag order / spelling) ---
 	rule("recursive delete",
-		`(?i)\brm\s+(?:`+seg+`*\s)?(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|(?:-[a-z]*r[a-z]*|--recursive)\s+(?:`+seg+`*\s)?(?:-[a-z]*f[a-z]*|--force)|(?:-[a-z]*f[a-z]*|--force)\s+(?:`+seg+`*\s)?(?:-[a-z]*r[a-z]*|--recursive))\b`),
+		`(?i)`+delVerbPrefix+`rm(?:\.exe)?\s+`+delMidArgs+`(?:`+rmBothShort+`|`+rmRecFlag+`\s+(?:`+seg+`*\s)?`+rmForceFlag+`|`+rmForceFlag+`\s+(?:`+seg+`*\s)?`+rmRecFlag+`)(?:$|[^a-z0-9_-])`),
 	rule("recursive delete",
-		`(?i)\b(?:remove-item|ri|rmdir|rd|del|erase)\b`+seg+`*\s-(?:r|re|rec[a-z]*)\b`+seg+`*\s-(?:f|fo[a-z]*)\b`),
+		`(?i)`+delVerbPrefix+`(?:remove-item|ri|rmdir|rd|del|erase)(?:\.exe)?\s+`+delMidArgs+psRecOrLong+`\s+(?:`+seg+`*\s)?`+psForceOrLng+`(?:$|[^a-z0-9_-])`),
 	rule("recursive delete",
-		`(?i)\b(?:remove-item|ri|rmdir|rd|del|erase)\b`+seg+`*\s-(?:f|fo[a-z]*)\b`+seg+`*\s-(?:r|re|rec[a-z]*)\b`),
-	rule("recursive delete", `(?i)\b(?:rd|rmdir|del|erase)\b`+seg+`*\s/s\b`),
-	rule("recursive delete", `(?i)\bfind\b`+seg+`*\s-delete\b`),
+		`(?i)`+delVerbPrefix+`(?:remove-item|ri|rmdir|rd|del|erase)(?:\.exe)?\s+`+delMidArgs+psForceOrLng+`\s+(?:`+seg+`*\s)?`+psRecOrLong+`(?:$|[^a-z0-9_-])`),
+	rule("recursive delete",
+		`(?i)`+delVerbPrefix+`(?:rd|rmdir|del|erase)(?:\.exe)?\s+`+delMidArgs+`/s(?:$|[\s"'`+"`"+`;&|)]|/[a-z](?:$|[\s"'`+"`"+`;&|)]))`),
+	rule("recursive delete",
+		`(?i)`+delVerbPrefix+`find(?:\.exe)?\s+`+delMidArgs+`-delete(?:$|[^a-z0-9_-])`),
 	// power off/reboot is checked structurally in containsPowerOrRebootCommand so grep/rg/log patterns like 'vm02|Reboot|shutdown' never false-positive.
 	rule("kills all processes", `(?i)\bkill\s+(?:-[a-z0-9]+\s+)*-1\s*(?:$|[;&|\n])`),
 
