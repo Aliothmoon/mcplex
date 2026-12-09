@@ -52,7 +52,9 @@ type StatsSummary struct {
 	EstTimeSavedMs      int64            `json:"estTimeSavedMs"`
 	TopWorkspaces       []KVCount        `json:"topWorkspaces,omitempty"`
 	ErrorCategories     []KVCount        `json:"errorCategories,omitempty"`
+	CaughtCategories    []KVCount        `json:"caughtCategories,omitempty"`
 	FailingCapabilities []CapFailureStat `json:"failingCapabilities,omitempty"`
+	CaughtCapabilities  []CapFailureStat `json:"caughtCapabilities,omitempty"`
 }
 
 // ParseSinceDuration parses human time windows for `mcplex stats --since` (e.g. "24h", "7d", "30d", "all").
@@ -107,10 +109,55 @@ func ComputeStats(entries []Entry) StatsSummary {
 
 	var totalDur int64
 	catCounts := map[string]int{}
+	caughtCatCounts := map[string]int{}
 	capFailCounts := map[string]int{}
-	capFailSample := map[string]string{}
+	capCaughtCounts := map[string]int{}
 	capTotalCounts := map[string]int{}
 	wsCounts := map[string]int{}
+
+	type sampleFreq struct {
+		count   int
+		lastSeq int
+	}
+	capFailSamples := map[string]map[string]*sampleFreq{}
+	capCaughtSamples := map[string]map[string]*sampleFreq{}
+	sampleSeq := 0
+	recordSample := func(bucket map[string]map[string]*sampleFreq, capName, rawErr string) {
+		rawErr = strings.TrimSpace(rawErr)
+		if rawErr == "" {
+			return
+		}
+		sample := rawErr
+		if len(sample) > 90 {
+			sample = output.SliceUTF8Bytes(sample, 90) + "..."
+		}
+		m := bucket[capName]
+		if m == nil {
+			m = map[string]*sampleFreq{}
+			bucket[capName] = m
+		}
+		sampleSeq++
+		if sf, ok := m[sample]; ok {
+			sf.count++
+			sf.lastSeq = sampleSeq
+		} else {
+			m[sample] = &sampleFreq{count: 1, lastSeq: sampleSeq}
+		}
+	}
+	pickTopSample := func(bucket map[string]map[string]*sampleFreq, capName string) string {
+		m := bucket[capName]
+		bestMsg := ""
+		bestCount := 0
+		bestSeq := -1
+		for msg, sf := range m {
+			if sf.count > bestCount || (sf.count == bestCount && sf.lastSeq > bestSeq) {
+				bestMsg = msg
+				bestCount = sf.count
+				bestSeq = sf.lastSeq
+			}
+		}
+		return bestMsg
+	}
 
 	for _, e := range entries {
 		s.TotalHostOps += e.HostOps
@@ -124,16 +171,24 @@ func ComputeStats(entries []Entry) StatsSummary {
 		if e.AutoSpilled {
 			s.AutoSpills++
 		}
+		isCaught := false
+		isHardFailure := false
 		switch e.Status {
 		case "ok":
 			s.CleanSuccesses++
 		case "partial_op_error":
 			s.PartialCaught++
+			isCaught = true
 		default:
 			s.HardErrors++
+			isHardFailure = true
 		}
 		if e.ErrorCategory != "" {
-			catCounts[e.ErrorCategory]++
+			if isHardFailure {
+				catCounts[e.ErrorCategory]++
+			} else if isCaught {
+				caughtCatCounts[e.ErrorCategory]++
+			}
 		}
 		wsName := strings.TrimSpace(e.Workspace)
 		if wsName == "" && strings.TrimSpace(e.Cwd) != "" {
@@ -147,15 +202,15 @@ func ComputeStats(entries []Entry) StatsSummary {
 				s.RawOpBytes += int64(tr.Bytes)
 			}
 			capTotalCounts[tr.Capability]++
-			if tr.Status == "error" {
+			if tr.Status != "error" || isSecondaryCancelTrace(tr) {
+				continue
+			}
+			if isHardFailure {
 				capFailCounts[tr.Capability]++
-				if _, exists := capFailSample[tr.Capability]; !exists && tr.Error != "" {
-					sample := tr.Error
-					if len(sample) > 90 {
-						sample = output.SliceUTF8Bytes(sample, 90) + "..."
-					}
-					capFailSample[tr.Capability] = sample
-				}
+				recordSample(capFailSamples, tr.Capability, tr.Error)
+			} else if isCaught {
+				capCaughtCounts[tr.Capability]++
+				recordSample(capCaughtSamples, tr.Capability, tr.Error)
 			}
 		}
 	}
@@ -176,6 +231,7 @@ func ComputeStats(entries []Entry) StatsSummary {
 	}
 	s.TopWorkspaces = wsSorted
 	s.ErrorCategories = sortMapCounts(catCounts)
+	s.CaughtCategories = sortMapCounts(caughtCatCounts)
 
 	if len(capFailCounts) > 0 {
 		failSorted := sortMapCounts(capFailCounts)
@@ -185,7 +241,19 @@ func ComputeStats(entries []Entry) StatsSummary {
 				Capability: kv.Key,
 				Failed:     kv.Count,
 				Total:      capTotalCounts[kv.Key],
-				Sample:     capFailSample[kv.Key],
+				Sample:     pickTopSample(capFailSamples, kv.Key),
+			})
+		}
+	}
+	if len(capCaughtCounts) > 0 {
+		caughtSorted := sortMapCounts(capCaughtCounts)
+		s.CaughtCapabilities = make([]CapFailureStat, 0, len(caughtSorted))
+		for _, kv := range caughtSorted {
+			s.CaughtCapabilities = append(s.CaughtCapabilities, CapFailureStat{
+				Capability: kv.Key,
+				Failed:     kv.Count,
+				Total:      capTotalCounts[kv.Key],
+				Sample:     pickTopSample(capCaughtSamples, kv.Key),
 			})
 		}
 	}
@@ -227,14 +295,21 @@ func FormatStatsSummary(s StatsSummary) string {
 	}
 
 	if len(s.ErrorCategories) > 0 {
-		fmt.Fprintln(&b, "\nError Categories (Optimization Targets):")
+		fmt.Fprintln(&b, "\nError Categories (Uncaught Failures):")
 		for _, kv := range s.ErrorCategories {
 			fmt.Fprintf(&b, "  - %-28s : %d\n", kv.Key, kv.Count)
 		}
 	}
 
+	if len(s.CaughtCategories) > 0 {
+		fmt.Fprintln(&b, "\nCaught / Recovered Probes (Non-Fatal):")
+		for _, kv := range s.CaughtCategories {
+			fmt.Fprintf(&b, "  - %-28s : %d\n", kv.Key, kv.Count)
+		}
+	}
+
 	if len(s.FailingCapabilities) > 0 {
-		fmt.Fprintln(&b, "\nFailing Host Capabilities:")
+		fmt.Fprintln(&b, "\nFailing Host Capabilities (Uncaught):")
 		for _, cf := range s.FailingCapabilities {
 			fmt.Fprintf(&b, "  - %-22s : %d / %d failed (sample: %s)\n", cf.Capability, cf.Failed, cf.Total, cf.Sample)
 		}

@@ -250,8 +250,12 @@ func ClassifyError(phase, msg string, traces []sandbox.OpTrace) string {
 		return "missing_payload"
 	case phase == "compile" || strings.Contains(low, "syntax check failed"):
 		return "ts_compile_error"
-	case strings.Contains(low, "unknownmethoderror") || strings.HasPrefix(low, "typeerror:"):
+	case strings.Contains(low, "unknownmethoderror") || (strings.HasPrefix(low, "typeerror:") && (strings.Contains(low, "is not a function") || strings.Contains(low, "has no member"))):
 		return "unknown_method_or_type"
+	case strings.HasPrefix(low, "typeerror:") && isNullDerefTypeError(low):
+		return "null_deref"
+	case strings.HasPrefix(low, "typeerror:"):
+		return "script_type_error"
 	case strings.Contains(low, "opbudgeterror") || strings.Contains(low, "operation budget") || strings.Contains(low, "op budget"):
 		return "op_budget_exceeded"
 	case strings.HasPrefix(low, "referenceerror:") || strings.HasPrefix(low, "rangeerror:") || strings.HasPrefix(low, "deadlockerror:"):
@@ -335,7 +339,20 @@ func isEditCapability(capName string) bool {
 		strings.HasPrefix(capName, "edit.") || strings.HasPrefix(capName, "tx.")
 }
 
+func isNullDerefTypeError(low string) bool {
+	return strings.Contains(low, "cannot read propert") ||
+		strings.Contains(low, "cannot set propert") ||
+		strings.Contains(low, "cannot destructure") ||
+		strings.Contains(low, "of undefined") ||
+		strings.Contains(low, "of null") ||
+		strings.Contains(low, "cannot convert undefined or null") ||
+		strings.Contains(low, "value is not an object")
+}
+
 func isSecondaryCancelTrace(t sandbox.OpTrace) bool {
+	if t.Status == "canceled" || t.Kind == "Canceled" {
+		return true
+	}
 	if t.Kind != "" && t.Kind != "Error" {
 		return false
 	}

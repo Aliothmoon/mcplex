@@ -297,6 +297,8 @@ type ExecInput struct {
 	Cwd            string            `json:"cwd,omitempty"`
 	Workspace      string            `json:"workspace,omitempty"`
 	Workspaces     workspace.Specs   `json:"workspaces,omitempty"`
+	Namespace      string            `json:"namespace,omitempty"`
+	SessionKey     string            `json:"sessionKey,omitempty"`
 	Title          string            `json:"title,omitempty"`
 	TimeoutMs      int               `json:"timeoutMs,omitempty"`
 	TimeoutSec     int               `json:"timeoutSec,omitempty"`
@@ -652,7 +654,15 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 	astBinder := &capabilities.ASTBinder{Policy: pol}
 	shellGit := &capabilities.ShellGitBinder{Policy: pol, Events: e.events, SessionID: evSid, RunID: runID}
 	editTx := &capabilities.EditTxBinder{Policy: pol, ShellRunner: shellGit, Locks: e.fileLocks, Events: e.events, SessionID: evSid, RunID: runID}
-	stateBinder := &capabilities.StateBinder{Store: store, SessionID: sid}
+	rawNS := strings.TrimSpace(in.Namespace)
+	if rawNS == "" {
+		rawNS = strings.TrimSpace(in.SessionKey)
+	}
+	normNS, nsErr := capabilities.ValidateStateNamespace(rawNS)
+	if nsErr != nil {
+		return "BadArgs: " + nsErr.Error(), true
+	}
+	stateBinder := &capabilities.StateBinder{Store: store, SessionID: sid, Namespace: normNS}
 
 	var timeout time.Duration
 	if in.TimeoutMs > 0 {

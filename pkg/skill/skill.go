@@ -163,11 +163,12 @@ Example (start dev server and wait for ready):
 	},
 	{
 		ID:      "state",
-		Title:   "state — Session Memory & Auto-Spill Paging",
-		Summary: "Sync state.get/set/delete/keys/clear and state.page(key, n, size?)",
-		Aliases: []string{"page", "paging", "spill", "memory", "session"},
-		Body: `- All ` + "`state.*`" + ` calls are **synchronous** (no ` + "`await`" + ` needed) and persist across turns within the same MCP session:
+		Title:   "state — Session Memory, Namespaces & Auto-Spill Paging",
+		Summary: "Sync state.get/set/delete/keys/clear, state.ns(name) isolation, and state.page(key, n, size?)",
+		Aliases: []string{"page", "paging", "spill", "memory", "session", "namespace", "ns"},
+		Body: `- All ` + "`state.*`" + ` calls are **synchronous** (no ` + "`await`" + ` needed) and persist across turns per workspace (` + "`2,228,224 B` (~2.1 MiB) per key, `8 MiB` total" + `):
   - ` + "`state.set(key, val)`" + ` · ` + "`state.get(key)`" + ` · ` + "`state.delete(key)`" + ` · ` + "`state.keys()`" + ` · ` + "`state.clear()`" + `
+- **Multi-agent namespace isolation**: Ordinary ` + "`state.*`" + ` keys are shared per workspace by default. When running concurrent subagents or swarm workers on the same workspace, pass ` + "`namespace`" + ` on ` + "`exec`" + ` or use ` + "`const ns = state.ns(\"worker-a\"); ns.set(\"entries\", ...)`" + ` so workers never overwrite each other's keys or wipe them with ` + "`clear()`" + `.
 - **Auto-spill paging**: When an ` + "`exec`" + ` response exceeds the inline byte cap, the full text is saved in memory under ` + "`'__result_N'`" + ` (` + "`'__last_result'`" + ` aliases the latest spill).
   - Read next page cleanly on line boundaries: ` + "`print(state.page('__result_N', 2))`" + ` (` + "`-1`" + ` = last page; optional 3rd arg ` + "`size`" + `).
   - Prefer explicit ` + "`'__result_N'`" + ` over ` + "`'__last_result'`" + ` when running concurrent ` + "`exec`" + ` calls.`,

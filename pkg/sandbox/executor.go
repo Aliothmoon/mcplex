@@ -233,8 +233,23 @@ func (env *ExecutionEnv) userCallSite() int {
 // hostFailure converts a Go error into a trace entry and a guest JS error object.
 func (env *ExecutionEnv) hostFailure(seq int, capability, target string, dur int64, line int, err error) (OpTrace, func() goja.Value) {
 	kind, msg, data := env.classifyHostError(err)
-	tr := OpTrace{Seq: seq, Capability: capability, Target: target, DurationMs: dur, Status: "error", Kind: kind, Error: msg}
+	status := "error"
+	if kind == KindCanceled || (env.Ctx != nil && errors.Is(env.Ctx.Err(), context.Canceled) && isCanceledOpMessage(msg)) {
+		kind = KindCanceled
+		status = "canceled"
+	}
+	tr := OpTrace{Seq: seq, Capability: capability, Target: target, DurationMs: dur, Status: status, Kind: kind, Error: msg}
 	return tr, func() goja.Value { return env.newJSHostError(kind, capability, msg, line, data) }
+}
+
+func isCanceledOpMessage(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "outer execution already ended") ||
+		strings.Contains(low, "outer program ended") ||
+		strings.HasPrefix(low, "canceled after ") ||
+		strings.Contains(low, " canceled after ") ||
+		strings.HasSuffix(low, ": canceled")
 }
 
 // SetNamespace creates or replaces a global object with the given async and sync methods.
@@ -1127,6 +1142,29 @@ var (
 		if (typeof globalThis.fs === "object" && globalThis.fs !== null && typeof globalThis.fs._bytes === "function") {
 			const rawBytes = globalThis.fs._bytes;
 			globalThis.fs.bytes = async (path, opts) => Buffer.from(await rawBytes(path, opts || {}), "base64");
+		}
+		if (typeof globalThis.state === "object" && globalThis.state !== null && typeof globalThis.state._nsCheck === "function") {
+			const rawState = globalThis.state;
+			const hidden = ["_nsCheck", "_nsGet", "_nsSet", "_nsDelete", "_nsKeys", "_nsClear", "_nsPage"];
+			const nsCache = Object.create(null);
+			rawState.ns = (name) => {
+				const norm = rawState._nsCheck(name);
+				if (nsCache[norm]) return nsCache[norm];
+				const handle = Object.freeze({
+					namespace: norm,
+					get: (key) => rawState._nsGet(norm, key),
+					set: (key, val) => rawState._nsSet(norm, key, val),
+					delete: (key) => rawState._nsDelete(norm, key),
+					keys: () => rawState._nsKeys(norm),
+					clear: () => rawState._nsClear(norm),
+					page: (...args) => rawState._nsPage(norm, ...args),
+				});
+				nsCache[norm] = handle;
+				return handle;
+			};
+			for (const k of hidden) {
+				Object.defineProperty(rawState, k, { enumerable: false });
+			}
 		}
 		if (typeof globalThis.tx === "object" && globalThis.tx !== null && typeof globalThis.tx._begin === "function") {
 			const rawTx = globalThis.tx;

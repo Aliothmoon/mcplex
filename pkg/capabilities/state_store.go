@@ -20,14 +20,61 @@ import (
 )
 
 const (
-	MaxStateEntryBytes = 2*1024*1024 + 128*1024 // ~2.125 MB per persisted user key (>= MaxSandboxReadBytes + JSON escaping)
-	MaxStateTotalBytes = 8 * 1024 * 1024        // 8 MB per workspace session (persisted user entries)
-	MaxSpillEntryBytes = 4 * 1024 * 1024        // 4 MB per in-memory auto-spill entry
-	MaxSpillTotalBytes = 4 * 1024 * 1024        // 4 MB in-memory cap per session for auto-spills
-	maxGlobalSpillPool = 32 * 1024 * 1024
-	lastResultKey      = "__last_result"
-	spillKeyPrefix     = "__result_"
+	MaxStateEntryBytes   = 2*1024*1024 + 128*1024 // ~2.125 MB per persisted user key (>= MaxSandboxReadBytes + JSON escaping)
+	MaxStateTotalBytes   = 8 * 1024 * 1024        // 8 MB per workspace session (persisted user entries)
+	MaxSpillEntryBytes   = 4 * 1024 * 1024        // 4 MB per in-memory auto-spill entry
+	MaxSpillTotalBytes   = 4 * 1024 * 1024        // 4 MB in-memory cap per session for auto-spills
+	maxGlobalSpillPool   = 32 * 1024 * 1024
+	lastResultKey        = "__last_result"
+	spillKeyPrefix       = "__result_"
+	stateNamespacePrefix = "__ns:"
+	maxStateNamespaceLen = 64
 )
+
+// ValidateStateNamespace normalizes and validates an optional state namespace name (e.g. "worker-a").
+// Empty input returns ("", nil) for the default workspace-shared state scope.
+func ValidateStateNamespace(raw string) (string, error) {
+	ns := strings.TrimSpace(raw)
+	if ns == "" {
+		return "", nil
+	}
+	if len(ns) > maxStateNamespaceLen {
+		return "", fmt.Errorf("state namespace %q exceeds %d characters", ns, maxStateNamespaceLen)
+	}
+	if strings.Contains(ns, stateNamespacePrefix) || strings.HasPrefix(ns, ":") || strings.HasSuffix(ns, ":") {
+		return "", fmt.Errorf("invalid state namespace %q (use letters, digits, '.', '_', '-', '/')", raw)
+	}
+	for i := 0; i < len(ns); i++ {
+		c := ns[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '/'
+		if !ok {
+			return "", fmt.Errorf("invalid state namespace %q (allowed characters: a-z, A-Z, 0-9, '.', '_', '-', '/')", raw)
+		}
+	}
+	return ns, nil
+}
+
+func storageKeyForNamespace(ns, key string) (string, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", errors.New("state key cannot be empty")
+	}
+	if strings.HasPrefix(key, stateNamespacePrefix) {
+		return "", fmt.Errorf("state key %q uses reserved prefix %q; use state.ns(name) instead", key, stateNamespacePrefix)
+	}
+	if isReservedSpillKey(key) {
+		return key, nil
+	}
+	if ns == "" {
+		return key, nil
+	}
+	return stateNamespacePrefix + ns + ":" + key, nil
+}
+
+func isNamespacedStorageKey(k string) bool {
+	return strings.HasPrefix(k, stateNamespacePrefix)
+}
 
 type sessionSpillBucket struct {
 	spills       map[string]stateEntry
@@ -217,7 +264,7 @@ func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
 		return nil, fmt.Errorf("state value must be JSON-serializable: %w", err)
 	}
 	if len(raw) > MaxStateEntryBytes {
-		return nil, fmt.Errorf("state value for '%s' (%d bytes) exceeds per-key limit (%d bytes)", key, len(raw), MaxStateEntryBytes)
+		return nil, fmt.Errorf("state value for '%s' (%d bytes) exceeds per-key limit (%d bytes / ~2.1 MiB); store a filtered summary or write to a file", key, len(raw), MaxStateEntryBytes)
 	}
 
 	detached := detachValue(val, raw)
@@ -442,8 +489,70 @@ func (s *StateStore) Keys() []string {
 	return s.KeysForSession("")
 }
 
-// KeysForSession lists all user keys plus sessionID's active spill keys (`__result_N` and `__last_result`).
+// SetWithEvictInNamespace stores val under key inside ns (empty ns = default workspace scope).
+func (s *StateStore) SetWithEvictInNamespace(ns, key string, val any) ([]string, error) {
+	normNS, err := ValidateStateNamespace(ns)
+	if err != nil {
+		return nil, err
+	}
+	trimmedKey := strings.TrimSpace(key)
+	if isReservedSpillKey(trimmedKey) {
+		return nil, fmt.Errorf("state key %q is reserved for automatic output spills (choose a custom key name)", trimmedKey)
+	}
+	storageKey, err := storageKeyForNamespace(normNS, trimmedKey)
+	if err != nil {
+		return nil, err
+	}
+	return s.SetWithEvict(storageKey, val)
+}
+
+// GetResolvedForSessionInNamespace retrieves key within ns (spill keys always resolve against sessionID).
+func (s *StateStore) GetResolvedForSessionInNamespace(sessionID, ns, key string) (any, string, bool) {
+	normNS, err := ValidateStateNamespace(ns)
+	if err != nil {
+		return nil, "", false
+	}
+	trimmedKey := strings.TrimSpace(key)
+	if trimmedKey == "" {
+		return nil, "", false
+	}
+	if isReservedSpillKey(trimmedKey) {
+		return s.GetResolvedForSession(sessionID, trimmedKey)
+	}
+	storageKey, err := storageKeyForNamespace(normNS, trimmedKey)
+	if err != nil {
+		return nil, "", false
+	}
+	val, resolved, ok := s.GetResolvedForSession(sessionID, storageKey)
+	if !ok {
+		return nil, "", false
+	}
+	if normNS != "" {
+		resolved = strings.TrimPrefix(resolved, stateNamespacePrefix+normNS+":")
+	}
+	return val, resolved, true
+}
+
+// DeleteForSessionInNamespace deletes key inside ns (or a session spill key).
+func (s *StateStore) DeleteForSessionInNamespace(sessionID, ns, key string) bool {
+	normNS, err := ValidateStateNamespace(ns)
+	if err != nil {
+		return false
+	}
+	storageKey, err := storageKeyForNamespace(normNS, key)
+	if err != nil {
+		return false
+	}
+	return s.DeleteForSession(sessionID, storageKey)
+}
+
+// KeysForSession lists all flat workspace user keys plus sessionID's active spill keys (`__result_N` and `__last_result`).
 func (s *StateStore) KeysForSession(sessionID string) []string {
+	return s.KeysForSessionInNamespace(sessionID, "")
+}
+
+// KeysForSessionInNamespace lists keys visible inside ns plus sessionID's active spill keys.
+func (s *StateStore) KeysForSessionInNamespace(sessionID, ns string) []string {
 	sid := strings.TrimSpace(sessionID)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -453,9 +562,21 @@ func (s *StateStore) KeysForSession(sessionID string) []string {
 	if b != nil {
 		spillCap = len(b.spills) + 1
 	}
+	normNS, _ := ValidateStateNamespace(ns)
+	nsPrefix := ""
+	if normNS != "" {
+		nsPrefix = stateNamespacePrefix + normNS + ":"
+	}
 	out := make([]string, 0, len(s.entries)+spillCap)
 	for k := range s.entries {
-		out = append(out, k)
+		if normNS == "" {
+			if isNamespacedStorageKey(k) {
+				continue
+			}
+			out = append(out, k)
+		} else if strings.HasPrefix(k, nsPrefix) {
+			out = append(out, strings.TrimPrefix(k, nsPrefix))
+		}
 	}
 	if b != nil {
 		for k := range b.spills {
@@ -481,16 +602,39 @@ func (s *StateStore) ClearSessionSpills(sessionID string) {
 	s.mu.Unlock()
 }
 
-// ClearForSession clears persisted user KV entries and sessionID's auto-spills without dropping other sessions' active spills.
+// ClearForSession clears flat workspace user KV entries and sessionID's auto-spills without dropping
+// other sessions' spills or isolated namespace entries.
 func (s *StateStore) ClearForSession(sessionID string) {
+	s.ClearForSessionInNamespace(sessionID, "")
+}
+
+// ClearForSessionInNamespace clears entries belonging solely to ns (when ns=="", clears flat workspace keys
+// and sessionID's auto-spills without touching isolated namespaces).
+func (s *StateStore) ClearForSessionInNamespace(sessionID, ns string) {
+	normNS, err := ValidateStateNamespace(ns)
+	if err != nil {
+		return
+	}
 	sid := strings.TrimSpace(sessionID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.entries) > 0 {
-		s.dirty = true
+	if normNS == "" {
+		for k := range s.entries {
+			if !isNamespacedStorageKey(k) {
+				delete(s.entries, k)
+				s.dirty = true
+			}
+		}
+		delete(s.sessionSpills, sid)
+		return
 	}
-	s.entries = map[string]stateEntry{}
-	delete(s.sessionSpills, sid)
+	nsPrefix := stateNamespacePrefix + normNS + ":"
+	for k := range s.entries {
+		if strings.HasPrefix(k, nsPrefix) {
+			delete(s.entries, k)
+			s.dirty = true
+		}
+	}
 }
 
 // Clear wipes all persisted entries and all in-memory auto-spills in the store.
@@ -666,99 +810,174 @@ func parsePageArgs(args []any) (key string, explicitKey bool, pageNum int, pageS
 	return key, explicitKey, pageNum, pageSize, nil
 }
 
-// StateBinder binds the `state` namespace (`get`, `set`, `delete`, `keys`, `clear`, `page`) into the sandbox.
+// StateBinder binds the `state` namespace (`get`, `set`, `delete`, `keys`, `clear`, `page`, `ns`) into the sandbox.
 type StateBinder struct {
 	Store     *StateStore
 	SessionID string
+	Namespace string // optional default namespace isolating ordinary state keys from sibling workers
 }
 
 func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
+	defaultNS, nsErr := ValidateStateNamespace(b.Namespace)
+	if nsErr != nil {
+		return sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", nsErr.Error())
+	}
+
+	doGet := func(ns string, args []any) (any, error) {
+		key, err := requireStringArg(args, 0, "key")
+		if err != nil {
+			return nil, err
+		}
+		val, _, ok := b.Store.GetResolvedForSessionInNamespace(b.SessionID, ns, key)
+		if !ok {
+			return nil, nil
+		}
+		return val, nil
+	}
+	doSet := func(ns string, args []any) (any, error) {
+		key, err := requireStringArg(args, 0, "key")
+		if err != nil {
+			return nil, err
+		}
+		var val any
+		if len(args) > 1 {
+			val = args[1]
+		}
+		evicted, err := b.Store.SetWithEvictInNamespace(ns, key, val)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"ok": true, "key": key}
+		if ns != "" {
+			out["namespace"] = ns
+		}
+		if len(evicted) > 0 {
+			env.AddWarning(fmt.Sprintf("state.set: auto-evicted %d oldest key(s) (%s) to stay within the 8MB workspace limit", len(evicted), joinLimited(evicted, 5)))
+			out["evicted"] = evicted
+		}
+		return out, nil
+	}
+	doDelete := func(ns string, args []any) (any, error) {
+		key, err := requireStringArg(args, 0, "key")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": b.Store.DeleteForSessionInNamespace(b.SessionID, ns, key)}, nil
+	}
+	doKeys := func(ns string) any {
+		return b.Store.KeysForSessionInNamespace(b.SessionID, ns)
+	}
+	doClear := func(ns string) any {
+		b.Store.ClearForSessionInNamespace(b.SessionID, ns)
+		return map[string]any{"ok": true}
+	}
+	doPage := func(ns string, args []any) (any, error) {
+		key, explicitKey, n, size, err := parsePageArgs(args)
+		if err != nil {
+			return nil, err
+		}
+		val, resolvedKey, ok := b.Store.GetResolvedForSessionInNamespace(b.SessionID, ns, key)
+		if !ok {
+			if explicitKey && key != lastResultKey {
+				return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "key '%s' not found in this workspace (spills are scoped to the session and cwd that produced them, or may have been evicted/cleared)", key)
+			}
+			return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "nothing to page yet (pages the last truncated output)")
+		}
+		text, isStr := val.(string)
+		if !isStr {
+			text = output.MarshalPretty(val)
+		}
+		pages := output.Paginate(text, size)
+		origN := n
+		if n < 0 {
+			n = len(pages) + n + 1
+		}
+		if n < 1 {
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "page out of range (1..%d)", len(pages))
+		}
+		footerKey := ""
+		if resolvedKey != "" && resolvedKey != lastResultKey {
+			footerKey = resolvedKey
+		}
+		displayKey := footerKey
+		if displayKey == "" {
+			displayKey = key
+		}
+		if n > len(pages) {
+			env.AddWarning(fmt.Sprintf("state.page: requested page %d exceeds total %d page(s) for '%s' (size=%d)", origN, len(pages), displayKey, size))
+			return fmt.Sprintf("[end of %s — requested page %d exceeds %d total page(s)]", displayKey, origN, len(pages)), nil
+		}
+		total := pages[len(pages)-1].LastLine
+		return pages[n-1].Text + "\n" + output.PageFooter(pages[n-1], n, len(pages), total, size, footerKey), nil
+	}
+	requireNS := func(args []any) (string, error) {
+		raw, err := requireStringArg(args, 0, "namespace")
+		if err != nil {
+			return "", err
+		}
+		norm, vErr := ValidateStateNamespace(raw)
+		if vErr != nil || norm == "" {
+			if vErr == nil {
+				vErr = errors.New("state namespace cannot be empty")
+			}
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", vErr.Error())
+		}
+		return norm, nil
+	}
+
 	syncMethods := map[string]sandbox.SyncHostFunc{
-		"get": func(_ context.Context, args []any) (any, error) {
-			key, err := requireStringArg(args, 0, "key")
-			if err != nil {
-				return nil, err
-			}
-			val, _, ok := b.Store.GetResolvedForSession(b.SessionID, key)
-			if !ok {
-				return nil, nil
-			}
-			return val, nil
-		},
-		"set": func(_ context.Context, args []any) (any, error) {
-			key, err := requireStringArg(args, 0, "key")
-			if err != nil {
-				return nil, err
-			}
-			var val any
-			if len(args) > 1 {
-				val = args[1]
-			}
-			evicted, err := b.Store.SetWithEvict(key, val)
-			if err != nil {
-				return nil, err
-			}
-			out := map[string]any{"ok": true, "key": key}
-			if len(evicted) > 0 {
-				env.AddWarning(fmt.Sprintf("state.set: auto-evicted %d oldest key(s) (%s) to stay within the 8MB workspace limit", len(evicted), joinLimited(evicted, 5)))
-				out["evicted"] = evicted
-			}
-			return out, nil
-		},
-		"delete": func(_ context.Context, args []any) (any, error) {
-			key, err := requireStringArg(args, 0, "key")
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"deleted": b.Store.DeleteForSession(b.SessionID, key)}, nil
-		},
-		"keys": func(_ context.Context, _ []any) (any, error) {
-			return b.Store.KeysForSession(b.SessionID), nil
-		},
-		"clear": func(_ context.Context, _ []any) (any, error) {
-			b.Store.ClearForSession(b.SessionID)
-			return map[string]any{"ok": true}, nil
-		},
+		"get":    func(_ context.Context, args []any) (any, error) { return doGet(defaultNS, args) },
+		"set":    func(_ context.Context, args []any) (any, error) { return doSet(defaultNS, args) },
+		"delete": func(_ context.Context, args []any) (any, error) { return doDelete(defaultNS, args) },
+		"keys":   func(_ context.Context, _ []any) (any, error) { return doKeys(defaultNS), nil },
+		"clear":  func(_ context.Context, _ []any) (any, error) { return doClear(defaultNS), nil },
 		// state.page(key, n?, size?) or state.page(n, size?) returns page n (negative = from the end)
 		// of a spilled/stored value with a footer locked to the concrete key so concurrent calls never mix.
-		"page": func(_ context.Context, args []any) (any, error) {
-			key, explicitKey, n, size, err := parsePageArgs(args)
+		"page": func(_ context.Context, args []any) (any, error) { return doPage(defaultNS, args) },
+
+		// Internal helpers wrapped by `state.ns(name)` in sandbox bootstrap.
+		"_nsCheck": func(_ context.Context, args []any) (any, error) { return requireNS(args) },
+		"_nsGet": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
 			if err != nil {
 				return nil, err
 			}
-			val, resolvedKey, ok := b.Store.GetResolvedForSession(b.SessionID, key)
-			if !ok {
-				if explicitKey && key != lastResultKey {
-					return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "key '%s' not found in this workspace (spills are scoped to the session and cwd that produced them, or may have been evicted/cleared)", key)
-				}
-				return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "nothing to page yet (pages the last truncated output)")
+			return doGet(ns, args[1:])
+		},
+		"_nsSet": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
+			if err != nil {
+				return nil, err
 			}
-			text, isStr := val.(string)
-			if !isStr {
-				text = output.MarshalPretty(val)
+			return doSet(ns, args[1:])
+		},
+		"_nsDelete": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
+			if err != nil {
+				return nil, err
 			}
-			pages := output.Paginate(text, size)
-			origN := n
-			if n < 0 {
-				n = len(pages) + n + 1
+			return doDelete(ns, args[1:])
+		},
+		"_nsKeys": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
+			if err != nil {
+				return nil, err
 			}
-			if n < 1 {
-				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "page out of range (1..%d)", len(pages))
+			return doKeys(ns), nil
+		},
+		"_nsClear": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
+			if err != nil {
+				return nil, err
 			}
-			footerKey := ""
-			if resolvedKey != "" && resolvedKey != lastResultKey {
-				footerKey = resolvedKey
+			return doClear(ns), nil
+		},
+		"_nsPage": func(_ context.Context, args []any) (any, error) {
+			ns, err := requireNS(args)
+			if err != nil {
+				return nil, err
 			}
-			displayKey := footerKey
-			if displayKey == "" {
-				displayKey = key
-			}
-			if n > len(pages) {
-				env.AddWarning(fmt.Sprintf("state.page: requested page %d exceeds total %d page(s) for '%s' (size=%d)", origN, len(pages), displayKey, size))
-				return fmt.Sprintf("[end of %s — requested page %d exceeds %d total page(s)]", displayKey, origN, len(pages)), nil
-			}
-			total := pages[len(pages)-1].LastLine
-			return pages[n-1].Text + "\n" + output.PageFooter(pages[n-1], n, len(pages), total, size, footerKey), nil
+			return doPage(ns, args[1:])
 		},
 	}
 	return env.SetNamespace("state", nil, syncMethods)

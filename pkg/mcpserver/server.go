@@ -751,6 +751,10 @@ func (s *Server) execToolDefinition() map[string]any {
 					"items":       map[string]any{"type": "string"},
 					"description": "Optional list of active workspace roots (paths or 'alias=path[:ro]') for multi-repo access; use workspaces.path(name, rel), { workspace }, or @alias/rel inside code.",
 				},
+				"namespace": map[string]any{
+					"type":        "string",
+					"description": "Optional state namespace (e.g. 'worker-a') to isolate state.get/set/keys/clear across concurrent subagents sharing one workspace.",
+				},
 				"title": map[string]any{
 					"type":        "string",
 					"description": "Short 2-6 word summary of what this program does (shown in status bar and logs).",

@@ -20,6 +20,7 @@ const (
 	KindNeedsApproval = "NeedsApproval" // policy requires the user's confirmation via a native tool
 	KindDenied        = "Denied"        // policy forbids the operation
 	KindTimeout       = "Timeout"
+	KindCanceled      = "Canceled"
 	KindBadArgs       = "BadArgs"
 	KindCmdFailed     = "CmdFailed" // command exited non-zero with throwOnError
 	KindError         = "Error"     // anything else
@@ -73,6 +74,9 @@ func (env *ExecutionEnv) classifyHostError(err error) (string, string, map[strin
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return KindTimeout, err.Error(), nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return KindCanceled, err.Error(), nil
 	}
 	return KindError, err.Error(), nil
 }
@@ -196,6 +200,9 @@ func PublicOpName(capability string) string {
 		return "t." + m
 	}
 	if ns, m, ok := strings.Cut(capability, "._"); ok {
+		if ns == "state" && strings.HasPrefix(m, "ns") && len(m) > 2 {
+			return "state.ns." + strings.ToLower(m[2:3]) + m[3:]
+		}
 		return ns + "." + m
 	}
 	return capability

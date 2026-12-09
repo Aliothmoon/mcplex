@@ -1693,6 +1693,7 @@ func builtinDescriptors() []ToolDescriptor {
 		{Ref: "state.get", Provider: "state", Name: "get", Description: "Read a value persisted across PTC turns in this workspace session"},
 		{Ref: "state.set", Provider: "state", Name: "set", Description: "Persist a JSON value across PTC turns in this workspace session"},
 		{Ref: "state.page", Provider: "state", Name: "page", Description: "Read a line-aligned page of a spilled or stored value (state.page(key, n, size?) or state.page(n))"},
+		{Ref: "state.ns", Provider: "state", Name: "ns", Description: "Open an isolated state namespace handle { get, set, delete, keys, clear, page } for concurrent subagents"},
 		{Ref: "workspaces.list", Provider: "workspaces", Name: "list", Description: "List mounted workspaces with { name, path, mode, primary } metadata"},
 		{Ref: "workspaces.path", Provider: "workspaces", Name: "path", Description: "Join a workspace alias with relative path segments into an absolute path"},
 	}
