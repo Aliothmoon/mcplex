@@ -288,6 +288,8 @@ type Model struct {
 
 	// Aggregate counters
 	totalRuns  int
+	totalOps   int
+	savedTurns int
 	totalCRUD  int
 	totalTasks int
 	activeRuns int
@@ -1603,8 +1605,14 @@ func (m *Model) ingestEventCore(ev events.Event) {
 
 	case events.KindExecEnd:
 		if g, ok := m.groupByRun[ev.RunID]; ok {
-			if g.endEv == nil && m.activeRuns > 0 {
-				m.activeRuns--
+			if g.endEv == nil {
+				if m.activeRuns > 0 {
+					m.activeRuns--
+				}
+				m.totalOps += ev.HostOps
+				if ev.HostOps > 1 {
+					m.savedTurns += ev.HostOps - 1
+				}
 			}
 			evCopy := ev
 			g.endEv = &evCopy

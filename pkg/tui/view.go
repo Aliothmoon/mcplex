@@ -230,6 +230,9 @@ func (m *Model) renderHeaderBar() string {
 
 	var metrics []string
 	metrics = append(metrics, fmt.Sprintf("%s %s", styleMuted.Render(fmt.Sprintf("%d", m.totalRuns)), styleDim.Render("runs")))
+	if m.savedTurns > 0 {
+		metrics = append(metrics, fmt.Sprintf("%s %s", styleAccent.Render(fmt.Sprintf("%d", m.savedTurns)), styleDim.Render("turns saved")))
+	}
 	metrics = append(metrics, fmt.Sprintf("%s %s", styleMuted.Render(fmt.Sprintf("%d", m.totalCRUD)), styleDim.Render("edits")))
 	if m.totalTasks > 0 {
 		metrics = append(metrics, fmt.Sprintf("%s %s", styleMuted.Render(fmt.Sprintf("%d", m.totalTasks)), styleDim.Render("tasks")))

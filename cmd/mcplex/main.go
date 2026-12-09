@@ -76,6 +76,8 @@ func runMain(argv []string) int {
 		return runLogs(args, true)
 	case "stats":
 		return runStats(args)
+	case "doctor":
+		return runDoctor(args)
 	case "oauth":
 		return runOAuth(args)
 	case "-h", "--help", "help":
@@ -103,7 +105,8 @@ Commands:
   ui [url]                   Attach interactive TUI to a running HTTP server
   run [--code <ts> | file]   Run a TypeScript Code Mode script directly
   skill [--tools all|exec]   Print the Code Mode Skill guide (Markdown)
-  logs / errors / stats      Inspect audit logs and execution metrics
+  logs / errors / stats      Inspect audit logs, error categories, and savings metrics
+  doctor [--json]            Run local health checks and VM / AST cache micro-benchmark
   oauth clients|revoke       List or revoke OAuth clients registered via serve --oauth
   version                    Print version
 
@@ -612,10 +615,17 @@ func runLogs(args []string, forceErrors bool) int {
 func runStats(args []string) int {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory")
+	since := fs.String("since", "all", "Time window (e.g. 24h, 7d, 30d, all)")
+	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 1
+	}
+	winDur, dErr := audit.ParseSinceDuration(*since)
+	if dErr != nil {
+		fmt.Fprintf(os.Stderr, "stats error: %v\n", dErr)
 		return 1
 	}
 	entries, _, err := audit.LoadEntries(*dataDir, false)
@@ -623,7 +633,16 @@ func runStats(args []string) int {
 		fmt.Fprintf(os.Stderr, "stats error: %v\n", err)
 		return 1
 	}
-	fmt.Print(audit.FormatStats(entries))
+	if winDur > 0 {
+		entries = audit.FilterEntriesSince(entries, time.Now().Add(-winDur))
+	}
+	summary := audit.ComputeStats(entries)
+	if *asJSON {
+		raw, _ := json.MarshalIndent(summary, "", "  ")
+		fmt.Println(string(raw))
+		return 0
+	}
+	fmt.Print(audit.FormatStatsSummary(summary))
 	return 0
 }
 
