@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aliothmoon/mcplex/internal/shellcmd"
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
@@ -89,13 +90,22 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if optBool(opts, "throwOnError", false) {
 				settle = false
 			}
+			enc := firstString(opts, "encoding")
+			if enc != "" {
+				if vErr := textenc.ValidateLabel(enc); vErr != nil {
+					return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", vErr.Error())
+				}
+			}
 			compact := optBool(opts, "compact", false)
 			extraEnv, _ := opts["env"].(map[string]any)
-			res, err := b.runShell(ctx, "sh.exec", workDir, cmdStr, cmdTimeout, settle, compact, firstString(opts, "shell"), extraEnv)
+			res, lossy, err := b.runShellWithEncoding(ctx, "sh.exec", workDir, cmdStr, cmdTimeout, settle, compact, firstString(opts, "shell"), enc, extraEnv)
 			if err != nil {
 				return nil, err
 			}
 			warnTruncatedOutput(env, "sh.exec", res)
+			if lossy > 0 {
+				env.AddWarning(fmt.Sprintf("sh.exec: output had %d invalid byte sequence(s) replaced with U+FFFD; pass { encoding } or set MCPLEX_FALLBACK_ENCODING", lossy))
+			}
 			return res, nil
 		},
 		// sh.run(file, args?, opts?) runs a program directly (no shell) -> { ok, exitCode, timedOut, stdout, stderr, durationMs }.
@@ -403,14 +413,19 @@ func (b *ShellGitBinder) RunSingleCommandDuration(parentCtx context.Context, cwd
 
 // runShell runs cmdLine through `shell` ("" = platform default) with optional extra environment variables.
 func (b *ShellGitBinder) runShell(parentCtx context.Context, toolName, cwd, cmdLine string, timeoutDur time.Duration, settle, compact bool, shell string, extraEnv map[string]any) (map[string]any, error) {
+	res, _, err := b.runShellWithEncoding(parentCtx, toolName, cwd, cmdLine, timeoutDur, settle, compact, shell, "", extraEnv)
+	return res, err
+}
+
+func (b *ShellGitBinder) runShellWithEncoding(parentCtx context.Context, toolName, cwd, cmdLine string, timeoutDur time.Duration, settle, compact bool, shell, enc string, extraEnv map[string]any) (map[string]any, int, error) {
 	if b.Policy != nil {
 		if err := b.Policy.CheckCommand(cmdLine); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	shellExe, shellArgs, dialect, err := resolveShellFull(shell)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if timeoutDur <= 0 {
 		timeoutDur = DefaultShellTimeout
@@ -488,13 +503,16 @@ func (b *ShellGitBinder) runShell(parentCtx context.Context, toolName, cwd, cmdL
 	if compact || timedOut || parentErr != nil {
 		maxCmdBytes = 8000
 	}
+	outDec, _ := textenc.DecodeStream([]byte(stdout.String()), enc)
+	errDec, _ := textenc.DecodeStream([]byte(stderr.String()), enc)
+	lossyCount := outDec.LossyCount + errDec.LossyCount
 	dropped := stdout.droppedBytes() + stderr.droppedBytes()
-	if raw := len(stdout.String()) + len(stderr.String()); !compact && !timedOut && parentErr == nil && raw > maxCmdBytes {
+	if raw := len(outDec.Text) + len(errDec.Text); !compact && !timedOut && parentErr == nil && raw > maxCmdBytes {
 		dropped += raw - maxCmdBytes
 	}
 	formatted := output.FormatCommandOutput(output.CommandFormatParams{
-		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
+		Stdout:   outDec.Text,
+		Stderr:   errDec.Text,
 		ExitCode: exitCode,
 		TimedOut: timedOut,
 		SpawnErr: spawnErr,
@@ -555,7 +573,7 @@ func (b *ShellGitBinder) runShell(parentCtx context.Context, toolName, cwd, cmdL
 
 	// If the outer vm_exec deadline or cancellation fired, return an error so the sandbox trace captures the partial stdout/stderr!
 	if parentErr != nil {
-		return nil, fmt.Errorf("%s", formatted)
+		return nil, lossyCount, fmt.Errorf("%s", formatted)
 	}
 
 	ok := exitCode == 0 && !timedOut && spawnErr == ""
@@ -575,9 +593,9 @@ func (b *ShellGitBinder) runShell(parentCtx context.Context, toolName, cwd, cmdL
 		if timedOut {
 			kind = sandbox.KindTimeout
 		}
-		return nil, sandbox.NewHostError(kind, map[string]any{"exitCode": exitCode}, "`%s` exit %d: %s", cmdLine, exitCode, output.TruncateWithByteNotice(formatted, 4000))
+		return nil, lossyCount, sandbox.NewHostError(kind, map[string]any{"exitCode": exitCode}, "`%s` exit %d: %s", cmdLine, exitCode, output.TruncateWithByteNotice(formatted, 4000))
 	}
-	return envelope, nil
+	return envelope, lossyCount, nil
 }
 
 const maxChecksPerCall = 12
@@ -1236,7 +1254,8 @@ func runReadOnlyGit(ctx context.Context, cwd string, gitArgs []string) (string, 
 		if sub == "grep" && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
 			return "", 0, nil
 		}
-		errMsg := strings.TrimSpace(stderr.String())
+		errDec, _ := textenc.DecodeStream([]byte(stderr.String()), "")
+		errMsg := strings.TrimSpace(errDec.Text)
 		lowErr := strings.ToLower(errMsg)
 		if strings.Contains(lowErr, "does not exist in '") ||
 			strings.Contains(lowErr, "exists on disk, but not in '") ||
@@ -1246,7 +1265,8 @@ func runReadOnlyGit(ctx context.Context, cwd string, gitArgs []string) (string, 
 		}
 		return "", 0, fmt.Errorf("git %s failed: %s", sub, errMsg)
 	}
-	text := strings.TrimRight(stdout.String(), "\r\n")
+	outDec, _ := textenc.DecodeStream([]byte(stdout.String()), "")
+	text := strings.TrimRight(outDec.Text, "\r\n")
 	dropped := stdout.droppedBytes()
 	if len(text) > maxGitOutputBytes {
 		dropped += len(text) - maxGitOutputBytes

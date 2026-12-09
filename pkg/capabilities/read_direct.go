@@ -17,6 +17,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
@@ -202,13 +203,17 @@ func readLineRangeDirect(absPath, targetPath string, fileSize int64, startLine, 
 		}
 		totalLines++
 		if totalLines >= s && totalLines <= e {
-			line := strings.TrimSuffix(string(rawLine), "\n")
-			line = strings.TrimSuffix(line, "\r")
 			if bytes.IndexByte(rawLine, 0) >= 0 {
 				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s appears to be binary (%s); use exec with fs.bytes/fs.hash", targetPath, formatHumanBytes(fileSize))
 			}
-			if !utf8.ValidString(line) {
-				line = strings.ToValidUTF8(line, "\uFFFD")
+			trimmedBytes := bytes.TrimSuffix(rawLine, []byte("\n"))
+			trimmedBytes = bytes.TrimSuffix(trimmedBytes, []byte("\r"))
+			var line string
+			if utf8.Valid(trimmedBytes) {
+				line = string(trimmedBytes)
+			} else {
+				dec, _ := textenc.DecodeStream(trimmedBytes, "")
+				line = dec.Text
 			}
 			formatted := line
 			if withNumbers {

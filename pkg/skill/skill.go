@@ -72,12 +72,13 @@ Example:
 	{
 		ID:      "ast",
 		Title:   "ast — Symbol Outlines & Targeted Symbol Reads",
-		Summary: "ast.outline, ast.outlines, ast.read(\"Type::method\"), ast.enclosingSymbol",
+		Summary: "ast.outline, ast.outlines, ast.read(\"Type::method\"), ast.enclosingSymbol, ast.search",
 		Aliases: []string{"outline", "symbol", "symbols", "parser"},
 		Body: `- ` + "`await ast.outline(path)`" + ` / ` + "`await ast.outlines(paths)`" + ` -> ` + "`{ file, totalLines, symbols: [{ kind, name, signature?, startLine, endLine }] }`" + `
   - Exact ` + "`go/parser`" + ` AST for Go + Tree-sitter AST (including ` + "`Type::method`" + ` / ` + "`Type.method`" + ` members) for C/C++, Rust, Python, TS/TSX/JS, Java, Kotlin, C#, plus Markdown.
 - ` + "`await ast.read(path, \"Type::method\", { lineNumbers? })`" + ` -> ` + "`{ kind, name, startLine, endLine, text }`" + ` (also accepts ` + "`Type.method`" + ` or bare ` + "`name`" + `)
 - ` + "`await ast.enclosingSymbol(path, line)`" + ` -> ` + "`{ kind, name, startLine, endLine } | null`" + `
+- ` + "`await ast.search(pattern, { path?, glob?, kind?, ignoreCase?, literal?, maxResults?, workspace? })`" + ` -> ` + "`Array<{ file, kind, name, signature?, startLine, endLine }>`" + ` (cross-file symbol search over cached outlines)
 
 Example:
 ` + "```ts\nconst sym = await ast.read(\"pkg/auth/jwt.go\", \"Verifier::Check\", { lineNumbers: true });\nprint(sym.text);\n```",

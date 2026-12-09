@@ -38,7 +38,7 @@ type FileOutline struct {
 	Error      string       `json:"error,omitempty"`
 }
 
-// ASTBinder exposes `ast.outline`, `ast.outlines`, and `ast.enclosingSymbol` to guest programs.
+// ASTBinder exposes `ast.outline`, `ast.outlines`, `ast.read`, `ast.enclosingSymbol`, and `ast.search` to guest programs.
 type ASTBinder struct {
 	Policy *policy.Engine
 }
@@ -247,17 +247,32 @@ func (b *ASTBinder) Bind(env *sandbox.ExecutionEnv) error {
 			}
 			return *best, nil
 		},
+		// ast.search(pattern, { path?, glob?, kind?, ignoreCase?, literal?, maxResults?, workspace? })
+		// searches symbols across files using the bounded outline cache.
+		"search": func(ctx context.Context, args []any) (any, error) {
+			pattern := ""
+			var opts map[string]any
+			if len(args) > 0 {
+				if m, ok := args[0].(map[string]any); ok {
+					opts = m
+					pattern = firstString(opts, "pattern", "query")
+				} else if s, ok := args[0].(string); ok {
+					pattern = s
+					opts = optsAt(args, 1)
+				} else if args[0] != nil {
+					return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "ast.search: first argument 'pattern' must be a string")
+				} else {
+					opts = optsAt(args, 1)
+				}
+			}
+			return b.searchSymbols(ctx, env, pattern, opts)
+		},
 	}
 	return env.SetNamespace("ast", asyncMethods, nil)
 }
 
 func extractFileOutline(workspaceCwd, absPath string) (FileOutline, error) {
-	raw, err := os.ReadFile(absPath)
-	if err != nil {
-		return FileOutline{}, err
-	}
-	syms, lines := outlineFromSource(absPath, raw)
-	return FileOutline{File: relDisplayPath(workspaceCwd, absPath), TotalLines: len(lines), Symbols: syms}, nil
+	return defaultOutlineCache.getOrParse(workspaceCwd, absPath)
 }
 
 func extractGoASTSymbols(absPath string, src []byte, lines []string) ([]SymbolInfo, bool) {

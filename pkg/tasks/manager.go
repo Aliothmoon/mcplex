@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aliothmoon/mcplex/internal/shellcmd"
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
@@ -1065,7 +1066,8 @@ func findMatchingLine(buf []byte, re *regexp.Regexp) (string, bool) {
 	if len(buf) == 0 {
 		return "", false
 	}
-	clean := output.StripAnsi(strings.ReplaceAll(string(buf), "\r\n", "\n"))
+	dec, _ := textenc.DecodeStream(buf, "")
+	clean := output.StripAnsi(strings.ReplaceAll(dec.Text, "\r\n", "\n"))
 	for _, line := range strings.Split(clean, "\n") {
 		if re.MatchString(line) {
 			return strings.TrimSpace(line), true
@@ -1083,7 +1085,8 @@ func (tk *managedTask) readTail(tailLines, maxBytes int) (string, int64, bool) {
 	if len(raw) == 0 {
 		return "", nextOff, false
 	}
-	clean := output.StripAnsi(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+	dec, _ := textenc.DecodeStream(raw, "")
+	clean := output.StripAnsi(strings.ReplaceAll(dec.Text, "\r\n", "\n"))
 	lines := strings.Split(strings.TrimSuffix(clean, "\n"), "\n")
 	truncated := false
 	if tailLines > 0 && len(lines) > tailLines {
@@ -1163,7 +1166,8 @@ func (tk *managedTask) readFromOffset(offset int64, maxBytes int) (string, int64
 		}
 	}
 
-	text := output.StripAnsi(strings.ReplaceAll(string(chunk), "\r\n", "\n"))
+	dec, _ := textenc.DecodeStream(chunk, "")
+	text := output.StripAnsi(strings.ReplaceAll(dec.Text, "\r\n", "\n"))
 	return text, nextOff, truncated
 }
 

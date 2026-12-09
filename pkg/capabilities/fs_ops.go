@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 )
 
@@ -126,6 +127,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if rmErr := os.Remove(abs); rmErr != nil {
 				return nil, rmErr
 			}
+			InvalidateOutlineCache(abs)
 			if b.Events.Active() {
 				emitFileDiff(b.Events, b.SessionID, b.RunID, "", "", "fs.rm", env.Cwd, relDisplayPath(env.Cwd, abs), abs, preBytes, nil, true, false)
 			}
@@ -174,6 +176,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if mvErr := os.Rename(absFrom, absTo); mvErr != nil {
 				return nil, mvErr
 			}
+			InvalidateOutlineCache(absFrom, absTo)
 			emitFileRename(b.Events, b.SessionID, b.RunID, "", "", "fs.rename", env.Cwd, relDisplayPath(env.Cwd, absFrom), absFrom, relDisplayPath(env.Cwd, absTo), absTo)
 			return nil, nil
 		},
@@ -426,20 +429,26 @@ func optsAt(args []any, i int) map[string]any {
 
 // readTailLines returns the last n lines by reading backwards in blocks (no full scan; fine for huge logs).
 func readTailLines(absPath, display string, n int, withNumbers bool) (string, error) {
+	txt, _, err := readTailLinesWithEncoding(absPath, display, n, withNumbers, "")
+	return txt, err
+}
+
+func readTailLinesWithEncoding(absPath, display string, n int, withNumbers bool, enc string) (string, int, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if info.Size() >= 2 {
 		var hdr [4]byte
 		hn, _ := f.ReadAt(hdr[:], 0)
 		if isUTF16, bigEndian := detectUTF16BOM(hdr[:hn]); isUTF16 {
-			return readTailLinesUTF16(f, info.Size(), display, n, withNumbers, bigEndian)
+			txt, uErr := readTailLinesUTF16(f, info.Size(), display, n, withNumbers, bigEndian)
+			return txt, 0, uErr
 		}
 	}
 	const block = 64 * 1024
@@ -453,17 +462,21 @@ func readTailLines(absPath, display string, n int, withNumbers bool) (string, er
 		pos -= size
 		chunk := make([]byte, size)
 		if _, err := f.ReadAt(chunk, pos); err != nil && err != io.EOF {
-			return "", err
+			return "", 0, err
 		}
 		buf = append(chunk, buf...)
 		if bytes.Count(bytes.TrimRight(buf, "\r\n"), []byte("\n")) >= n {
 			break
 		}
 	}
-	if bytes.IndexByte(buf, 0) >= 0 {
-		return "", binaryFileHostError(display)
+	if textenc.LooksBinary(buf) {
+		return "", 0, binaryFileHostError(display)
 	}
-	text := strings.TrimRight(strings.ReplaceAll(string(buf), "\r\n", "\n"), "\n")
+	dec, dErr := textenc.DecodeStream(buf, enc)
+	if dErr != nil {
+		return "", 0, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+	}
+	text := strings.TrimRight(strings.ReplaceAll(dec.Text, "\r\n", "\n"), "\n")
 	lines := strings.Split(text, "\n")
 	if pos > 0 && len(lines) > 0 {
 		lines = lines[1:] // first line may be partial
@@ -471,20 +484,17 @@ func readTailLines(absPath, display string, n int, withNumbers bool) (string, er
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	for i := range lines {
-		lines[i] = strings.ToValidUTF8(lines[i], "\uFFFD")
-	}
 	if withNumbers {
 		total, err := countLines(f)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		first := total - len(lines) + 1
 		for i := range lines {
 			lines[i] = fmt.Sprintf("%d: %s", first+i, lines[i])
 		}
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n"), dec.LossyCount, nil
 }
 
 // countLines counts lines in f (a final line without a trailing newline counts too).

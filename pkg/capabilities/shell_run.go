@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aliothmoon/mcplex/internal/shellcmd"
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
@@ -227,6 +228,12 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 	} else {
 		file = normFile
 	}
+	enc := firstString(opts, "encoding")
+	if enc != "" {
+		if vErr := textenc.ValidateLabel(enc); vErr != nil {
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", vErr.Error())
+		}
+	}
 	line := displayArgv(file, argv)
 	if err := b.Policy.CheckCommand(line); err != nil {
 		return nil, err
@@ -329,8 +336,8 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 		}
 	}
 
-	cleanOut := cleanStream(stdout.String())
-	cleanErr := cleanStream(stderr.String())
+	cleanOut, lossyOut := cleanStreamWithEncoding(stdout.String(), enc)
+	cleanErr, lossyErr := cleanStreamWithEncoding(stderr.String(), enc)
 	if live != nil {
 		combined := cleanOut
 		if cleanErr != "" {
@@ -386,6 +393,9 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 			env.AddWarning(fmt.Sprintf("sh.run: %s middle truncated (%d bytes dropped); pass { maxBytes } or redirect to a file", name, d))
 		}
 	}
+	if totalLossy := lossyOut + lossyErr; totalLossy > 0 {
+		env.AddWarning(fmt.Sprintf("sh.run: output had %d invalid byte sequence(s) replaced with U+FFFD; pass { encoding } or set MCPLEX_FALLBACK_ENCODING", totalLossy))
+	}
 
 	res := map[string]any{
 		"ok":         exitCode == 0 && !timedOut,
@@ -414,8 +424,17 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 
 // cleanStream normalizes CRLF, strips ANSI colors and the trailing newline so `stdout` is ready for split/JSON.parse.
 func cleanStream(s string) string {
+	clean, _ := cleanStreamWithEncoding(s, "")
+	return clean
+}
+
+func cleanStreamWithEncoding(s, enc string) (string, int) {
+	dec, err := textenc.DecodeStream([]byte(s), enc)
+	if err == nil {
+		s = dec.Text
+	}
 	s = output.StripAnsi(strings.ReplaceAll(s, "\r\n", "\n"))
-	return strings.TrimRight(s, "\n")
+	return strings.TrimRight(s, "\n"), dec.LossyCount
 }
 
 // mergeEnv overlays extra variables on the current environment. A value of null removes the variable.

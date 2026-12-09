@@ -1,7 +1,6 @@
 package capabilities
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,7 +8,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf16"
-	"unicode/utf8"
+
+	"github.com/aliothmoon/mcplex/internal/textenc"
 )
 
 var errUTF16Binary = errors.New("utf16 stream contains binary/nul data")
@@ -54,16 +54,19 @@ func decodeUTF16Units(payload []byte, bigEndian bool) (string, bool) {
 	return string(utf16.Decode(u16s)), true
 }
 
-// decodeTextBytes validates raw text bytes, transparently decoding UTF-16LE/UTF-16BE BOM files
-// (such as Windows PowerShell `>` redirected logs) into UTF-8 while still rejecting binary files.
+// decodeTextBytes validates raw text bytes, transparently decoding UTF-16 BOM files and
+// non-UTF-8 legacy text (via Windows active codepage or MCPLEX_FALLBACK_ENCODING) into UTF-8
+// while still rejecting binary files.
 func decodeTextBytes(raw []byte) (string, bool) {
-	if isUTF16, bigEndian := detectUTF16BOM(raw); isUTF16 {
-		return decodeUTF16Units(raw[2:], bigEndian)
-	}
-	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+	res, ok, err := textenc.DecodeFileText(raw, "")
+	if err != nil || !ok {
 		return "", false
 	}
-	return string(raw), true
+	return res.Text, true
+}
+
+func decodeTextBytesWithEncoding(raw []byte, enc string) (textenc.DecodeResult, bool, error) {
+	return textenc.DecodeFileText(raw, enc)
 }
 
 type utf16ToUTF8Reader struct {

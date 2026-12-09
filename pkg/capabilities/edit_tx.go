@@ -522,6 +522,7 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if rmErr := os.Remove(abs); rmErr != nil {
 				return nil, rmErr
 			}
+			InvalidateOutlineCache(abs)
 			emitFileDiff(b.Events, b.SessionID, b.RunID, tx.id, "open", "tx.rm", env.Cwd, rel, abs, orig, nil, true, false)
 			return nil, nil
 		},
@@ -598,6 +599,7 @@ func (b *EditTxBinder) Bind(env *sandbox.ExecutionEnv) error {
 			if mvErr := os.Rename(absFrom, absTo); mvErr != nil {
 				return nil, mvErr
 			}
+			InvalidateOutlineCache(absFrom, absTo)
 			emitFileRename(b.Events, b.SessionID, b.RunID, tx.id, "open", "tx.rename", env.Cwd, relDisplayPath(env.Cwd, absFrom), absFrom, relDisplayPath(env.Cwd, absTo), absTo)
 			return nil, nil
 		},
@@ -674,6 +676,7 @@ func restoreSnapshot(snap fileSnapshot) error {
 			err = writeFileForRollback(snap.absPath, snap.origBytes, snap.mode)
 		} else {
 			err = os.Remove(snap.absPath)
+			InvalidateOutlineCache(snap.absPath)
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}

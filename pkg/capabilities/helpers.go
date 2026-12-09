@@ -192,6 +192,7 @@ func snapshotKeyForPath(absPath string) string {
 func writeFileAtomic(absPath string, data []byte, explicitMode os.FileMode, allowOverwriteReadOnly, followSymlink bool) error {
 	mode := explicitMode
 	writeTarget := absPath
+	defer func() { InvalidateOutlineCache(absPath, writeTarget) }()
 	if info, err := os.Lstat(absPath); err == nil {
 		if info.IsDir() {
 			return &os.PathError{Op: "open", Path: absPath, Err: fmt.Errorf("is a directory")}

@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/events"
 	"github.com/aliothmoon/mcplex/pkg/output"
 	"github.com/aliothmoon/mcplex/pkg/policy"
@@ -134,24 +135,34 @@ func (b *FSSearchBinder) readTextCore(cwd, targetPath string, opts map[string]an
 	withNumbers := optBool(opts, "lineNumbers", false)
 	tail := optInt(opts, "tail", 0)
 	explicitMB := optInt(opts, "maxBytes", 0)
+	enc := firstString(opts, "encoding")
+	if enc != "" {
+		if vErr := textenc.ValidateLabel(enc); vErr != nil {
+			return "", "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", vErr.Error())
+		}
+	}
 	readCap := MaxSandboxReadBytes
 	if explicitMB > 0 {
 		readCap = minInt(explicitMB, MaxExplicitSandboxReadBytes)
 	}
 	if isGzipFile(absPath) {
-		txt, gErr := readGzippedText(absPath, targetPath, startLine, endLine, limit, tail, withNumbers, readCap)
+		txt, gErr := readGzippedText(absPath, targetPath, startLine, endLine, limit, tail, withNumbers, readCap, enc)
 		return txt, "", gErr
 	}
 	if tail > 0 {
-		txt, tErr := readTailLines(absPath, targetPath, tail, withNumbers)
-		return txt, "", tErr
+		txt, lossy, tErr := readTailLinesWithEncoding(absPath, targetPath, tail, withNumbers, enc)
+		warn := ""
+		if tErr == nil && lossy > 0 {
+			warn = fmt.Sprintf("fs.read: %s had %d invalid byte sequence(s) replaced with U+FFFD; pass { encoding } or fs.bytes()", targetPath, lossy)
+		}
+		return txt, warn, tErr
 	}
 	if info.Size() > int64(readCap) {
 		if !hasRange {
 			// When caller explicitly requests a sub-2MB byte budget (e.g. `{ maxBytes: 16000 }` on a 43KB or 800KB file),
 			// stream-slice the requested head preview cleanly on a UTF-8/UTF-16 rune boundary instead of rejecting.
 			if explicitMB > 0 && explicitMB < MaxSandboxReadBytes {
-				txt, hErr := readBoundedHeadBytes(absPath, targetPath, readCap, withNumbers)
+				txt, hErr := readBoundedHeadBytes(absPath, targetPath, readCap, withNumbers, enc)
 				if hErr != nil {
 					return "", "", hErr
 				}
@@ -166,24 +177,31 @@ func (b *FSSearchBinder) readTextCore(cwd, targetPath string, opts map[string]an
 			}
 			return "", "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is %d bytes (>%dB maxBytes cap); pass { startLine, endLine }, { tail: N }, or use search.rg", targetPath, info.Size(), readCap)
 		}
-		txt, rErr := readBoundedLineRange(absPath, targetPath, startLine, endLine, limit, withNumbers)
+		txt, rErr := readBoundedLineRange(absPath, targetPath, startLine, endLine, limit, withNumbers, enc)
 		return txt, "", rErr
 	}
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
 		return "", "", err
 	}
-	decoded, ok := decodeTextBytes(raw)
+	dec, ok, dErr := decodeTextBytesWithEncoding(raw, enc)
+	if dErr != nil {
+		return "", "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+	}
 	if !ok {
 		return "", "", binaryFileHostError(targetPath)
 	}
-	text := strings.ReplaceAll(decoded, "\r\n", "\n")
+	lossyWarn := ""
+	if dec.LossyCount > 0 {
+		lossyWarn = fmt.Sprintf("fs.read: %s had %d invalid byte sequence(s) replaced with U+FFFD; pass { encoding } or fs.bytes()", targetPath, dec.LossyCount)
+	}
+	text := strings.ReplaceAll(dec.Text, "\r\n", "\n")
 	if withNumbers && !hasRange {
 		lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 		for i, l := range lines {
 			lines[i] = fmt.Sprintf("%d: %s", i+1, l)
 		}
-		return strings.Join(lines, "\n"), "", nil
+		return strings.Join(lines, "\n"), lossyWarn, nil
 	}
 	if hasRange {
 		lines := strings.Split(text, "\n")
@@ -195,7 +213,7 @@ func (b *FSSearchBinder) readTextCore(cwd, targetPath string, opts map[string]an
 			e = s + limit - 1
 		}
 		if s > len(lines) {
-			return "", "", nil
+			return "", lossyWarn, nil
 		}
 		if e < s {
 			return "", "", fmt.Errorf("invalid range: startLine (%d) > endLine (%d)", s, e)
@@ -206,11 +224,11 @@ func (b *FSSearchBinder) readTextCore(cwd, targetPath string, opts map[string]an
 			for i, l := range selected {
 				numbered[i] = fmt.Sprintf("%d: %s", s+i, l)
 			}
-			return strings.Join(numbered, "\n"), "", nil
+			return strings.Join(numbered, "\n"), lossyWarn, nil
 		}
-		return strings.Join(selected, "\n"), "", nil
+		return strings.Join(selected, "\n"), lossyWarn, nil
 	}
-	return text, "", nil
+	return text, lossyWarn, nil
 }
 
 const maxGzipScanBytes = 64 * 1024 * 1024 // 64 MB streaming gunzip cap for range/tail reads
@@ -230,7 +248,7 @@ func isGzipFile(absPath string) bool {
 	return err == nil && n == 2 && hdr[0] == 0x1f && hdr[1] == 0x8b
 }
 
-func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail int, withNumbers bool, readCap int) (string, error) {
+func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail int, withNumbers bool, readCap int, enc string) (string, error) {
 	if readCap <= 0 {
 		readCap = MaxSandboxReadBytes
 	}
@@ -256,11 +274,14 @@ func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail
 			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil,
 				"%s decompresses to >2MB; pass { maxBytes } (up to 16MB), { startLine, endLine }, { tail: N }, or use zlib.gunzipSync", targetPath)
 		}
-		decoded, ok := decodeTextBytes(raw)
+		dec, ok, dErr := decodeTextBytesWithEncoding(raw, enc)
+		if dErr != nil {
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+		}
 		if !ok {
 			return "", binaryFileHostError(targetPath)
 		}
-		text := strings.ReplaceAll(decoded, "\r\n", "\n")
+		text := strings.ReplaceAll(dec.Text, "\r\n", "\n")
 		if withNumbers {
 			lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 			for i, l := range lines {
@@ -282,10 +303,14 @@ func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail
 		total := 0
 		for sc.Scan() {
 			rawLine := sc.Bytes()
-			if bytes.IndexByte(rawLine, 0) >= 0 || !utf8.Valid(rawLine) {
+			dec, ok, dErr := decodeTextBytesWithEncoding(rawLine, enc)
+			if dErr != nil {
+				return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+			}
+			if !ok {
 				return "", binaryFileHostError(targetPath)
 			}
-			ring[total%tail] = string(rawLine)
+			ring[total%tail] = strings.TrimSuffix(dec.Text, "\r")
 			total++
 		}
 		if scanErr := sc.Err(); scanErr != nil {
@@ -328,11 +353,15 @@ func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail
 	for sc.Scan() {
 		rawLine := sc.Bytes()
 		lineNum++
-		if bytes.IndexByte(rawLine, 0) >= 0 || !utf8.Valid(rawLine) {
+		dec, ok, dErr := decodeTextBytesWithEncoding(rawLine, enc)
+		if dErr != nil {
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+		}
+		if !ok {
 			return "", binaryFileHostError(targetPath)
 		}
 		if lineNum >= s && lineNum <= e {
-			clean := string(rawLine)
+			clean := strings.TrimSuffix(dec.Text, "\r")
 			if withNumbers {
 				clean = fmt.Sprintf("%d: %s", lineNum, clean)
 			}
@@ -2144,7 +2173,7 @@ func buildTreeList(pol *policy.Engine, workspaceCwd, root string, maxDepth, maxI
 	return out
 }
 
-func readBoundedLineRange(absPath, targetPath string, startLine, endLine, limit int, withNumbers bool) (string, error) {
+func readBoundedLineRange(absPath, targetPath string, startLine, endLine, limit int, withNumbers bool, enc string) (string, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
 		return "", err
@@ -2177,11 +2206,24 @@ func readBoundedLineRange(absPath, targetPath string, startLine, endLine, limit 
 	for scanner.Scan() {
 		rawLine := scanner.Bytes()
 		lineNum++
-		if bytes.IndexByte(rawLine, 0) >= 0 || !utf8.Valid(rawLine) {
-			return "", fmt.Errorf("file '%s' appears to be binary", targetPath)
+		var cleanLine string
+		if bytes.IndexByte(rawLine, 0) >= 0 {
+			return "", binaryFileHostError(targetPath)
+		}
+		if utf8.Valid(rawLine) && (enc == "" || strings.EqualFold(enc, "auto") || strings.EqualFold(enc, "utf-8") || strings.EqualFold(enc, "utf8")) {
+			cleanLine = string(rawLine)
+		} else {
+			dec, ok, dErr := decodeTextBytesWithEncoding(rawLine, enc)
+			if dErr != nil {
+				return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+			}
+			if !ok {
+				return "", binaryFileHostError(targetPath)
+			}
+			cleanLine = dec.Text
 		}
 		if lineNum >= s && lineNum <= e {
-			clean := string(rawLine)
+			clean := strings.TrimSuffix(cleanLine, "\r")
 			if withNumbers {
 				clean = fmt.Sprintf("%d: %s", lineNum, clean)
 			}
@@ -2268,7 +2310,7 @@ func binaryFileHostError(display string) error {
 	)
 }
 
-func readBoundedHeadBytes(absPath, targetPath string, maxBytes int, withNumbers bool) (string, error) {
+func readBoundedHeadBytes(absPath, targetPath string, maxBytes int, withNumbers bool, enc string) (string, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
 		return "", err
@@ -2279,12 +2321,23 @@ func readBoundedHeadBytes(absPath, targetPath string, maxBytes int, withNumbers 
 	if err != nil {
 		return "", err
 	}
+	slicedAtCap := len(raw) == maxBytes
 	raw = trimPartialTrailingRuneBytes(raw)
-	decoded, ok := decodeTextBytes(raw)
+	dec, ok, dErr := decodeTextBytesWithEncoding(raw, enc)
+	if dErr != nil {
+		return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", dErr.Error())
+	}
+	// If maxBytes sliced mid-character in a 2-byte legacy encoding (e.g. GBK/Shift-JIS/Big5),
+	// drop 1 trailing high byte and retry decoding cleanly.
+	if slicedAtCap && len(raw) > 1 && raw[len(raw)-1] >= 0x80 && (!ok || (dec.UsedFallback && dec.LossyCount > 0 && strings.HasSuffix(dec.Text, "\uFFFD"))) {
+		if retryDec, retryOk, retryErr := decodeTextBytesWithEncoding(raw[:len(raw)-1], enc); retryErr == nil && retryOk && retryDec.LossyCount <= dec.LossyCount {
+			dec, ok = retryDec, retryOk
+		}
+	}
 	if !ok {
 		return "", binaryFileHostError(targetPath)
 	}
-	text := strings.ReplaceAll(decoded, "\r\n", "\n")
+	text := strings.ReplaceAll(dec.Text, "\r\n", "\n")
 	if withNumbers {
 		lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 		for i, l := range lines {

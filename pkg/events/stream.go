@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aliothmoon/mcplex/internal/textenc"
 	"github.com/aliothmoon/mcplex/pkg/output"
 )
 
@@ -308,10 +309,14 @@ func (s *LiveStream) popValidUTF8Locked(flushAll bool) []byte {
 }
 
 func cleanLiveChunk(b []byte) string {
-	s := strings.ReplaceAll(string(b), "\r\n", "\n")
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "\uFFFD")
+	var s string
+	if utf8.Valid(b) {
+		s = string(b)
+	} else {
+		dec, _ := textenc.DecodeStream(b, "")
+		s = dec.Text
 	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return output.StripAnsi(s)
 }
 

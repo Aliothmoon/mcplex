@@ -1682,6 +1682,7 @@ func builtinDescriptors() []ToolDescriptor {
 		{Ref: "ast.outline", Provider: "ast", Name: "outline", Description: "Extract Go AST / TS / Python / Rust / Java / Markdown symbol startLine..endLine ranges"},
 		{Ref: "ast.outlines", Provider: "ast", Name: "outlines", Description: "Batch-extract symbol outlines across up to 50 files"},
 		{Ref: "ast.enclosingSymbol", Provider: "ast", Name: "enclosingSymbol", Description: "Find the innermost function/method/type enclosing a 1-based line number"},
+		{Ref: "ast.search", Provider: "ast", Name: "search", Description: "Search code symbols by regex/name/kind across files using the cached AST outline index"},
 		{Ref: "edit.apply", Provider: "edit", Name: "apply", Description: "Atomically apply multi-hunk & multi-file edits with CRLF preservation and closest-line hints"},
 		{Ref: "tx.begin", Provider: "tx", Name: "begin", Description: "Start an in-memory snapshot transaction supporting edit/write/verify/commit/rollback"},
 		{Ref: "git.status", Provider: "git", Name: "status", Description: "Structured git branch, clean, staged, modified, and untracked files"},
