@@ -195,3 +195,64 @@ func TestClassifyErrorSkipsSecondaryShellCancelTrace(t *testing.T) {
 		t.Fatalf("expected primary 'not_found' category instead of secondary shell cancel, got %q", got)
 	}
 }
+
+func TestLoadEntriesAndRecentEntriesIncludeRotatedBackup(t *testing.T) {
+	dataDir := t.TempDir()
+	logsDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bakContent := strings.Join([]string{
+		`{"id":"r1","timestamp":"2026-12-10T10:00:00Z","status":"ok","hostOps":2}`,
+		`{"id":"r2","timestamp":"2026-12-11T10:00:00Z","status":"ok","hostOps":3}`,
+		`{"id":"r3","timestamp":"2026-12-12T10:00:00Z","status":"ok","hostOps":4}`,
+		`{"id":"r4","timestamp":"2026-12-13T00:00:00Z","status":"ok","hostOps":5}`,
+	}, "\n") + "\n"
+	// Include overlapping duplicate r4 to verify deduplication across rotation boundary.
+	curContent := strings.Join([]string{
+		`{"id":"r4","timestamp":"2026-12-13T00:00:00Z","status":"ok","hostOps":5}`,
+		`{"id":"r5","timestamp":"2026-12-13T01:00:00Z","status":"ok","hostOps":6}`,
+	}, "\n") + "\n"
+
+	if err := os.WriteFile(filepath.Join(logsDir, "executions.jsonl.1"), []byte(bakContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "executions.jsonl"), []byte(curContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	all, files, err := LoadEntries(dataDir, false)
+	if err != nil {
+		t.Fatalf("LoadEntries err: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 usedFiles (.1 + current), got %v", files)
+	}
+	if len(all) != 5 || all[0].ID != "r1" || all[4].ID != "r5" {
+		t.Fatalf("expected 5 deduplicated entries r1..r5, got %d (%+v)", len(all), all)
+	}
+
+	// LoadRecentEntries backfills from .1 when current file has fewer than maxTail entries.
+	recent4, recentFiles, err := LoadRecentEntries(dataDir, false, 4)
+	if err != nil {
+		t.Fatalf("LoadRecentEntries(4) err: %v", err)
+	}
+	if len(recentFiles) != 2 {
+		t.Fatalf("expected 2 files when backfilling from .1, got %v", recentFiles)
+	}
+	if len(recent4) != 4 || recent4[0].ID != "r2" || recent4[3].ID != "r5" {
+		t.Fatalf("expected r2..r5, got %+v", recent4)
+	}
+
+	// When current file already satisfies maxTail, .1 is not read.
+	recent2, curOnlyFiles, err := LoadRecentEntries(dataDir, false, 2)
+	if err != nil {
+		t.Fatalf("LoadRecentEntries(2) err: %v", err)
+	}
+	if len(curOnlyFiles) != 1 || filepath.Base(curOnlyFiles[0]) != "executions.jsonl" {
+		t.Fatalf("expected only current file when tail fits, got %v", curOnlyFiles)
+	}
+	if len(recent2) != 2 || recent2[0].ID != "r4" || recent2[1].ID != "r5" {
+		t.Fatalf("expected r4..r5, got %+v", recent2)
+	}
+}

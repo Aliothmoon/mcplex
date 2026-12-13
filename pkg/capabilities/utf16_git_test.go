@@ -277,3 +277,16 @@ func TestSearchRgContextCanceledWording(t *testing.T) {
 		t.Fatalf("expected 'search.rg canceled:' wording instead of 'timed out', got: %v", err)
 	}
 }
+
+func TestOptionalGitTailArgsCountAlias(t *testing.T) {
+	for _, key := range []string{"n", "count", "limit", "maxCount"} {
+		got, err := optionalGitTailArgs([]any{map[string]any{key: 7, "oneline": true}})
+		if err != nil {
+			t.Fatalf("key %q returned unexpected error: %v", key, err)
+		}
+		joined := strings.Join(got, " ")
+		if !strings.Contains(joined, "-n7") || !strings.Contains(joined, "--oneline") {
+			t.Fatalf("key %q expected -n7 and --oneline, got %v", key, got)
+		}
+	}
+}

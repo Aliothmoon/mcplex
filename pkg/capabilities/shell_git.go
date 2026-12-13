@@ -1528,7 +1528,7 @@ func optionalGitTailArgs(args []any) ([]string, error) {
 				}
 				flags = append(flags, gitValueFlags[k]+s)
 			}
-		case k == "n" || k == "limit" || k == "maxCount":
+		case k == "n" || k == "limit" || k == "maxCount" || k == "count":
 			if n, ok := toInt(v); ok && n > 0 {
 				flags = append(flags, fmt.Sprintf("-n%d", n))
 			}

@@ -423,7 +423,27 @@ func DiscoverLogDirs(explicitDataDir string) []string {
 	return out
 }
 
-// LoadEntries loads entries across discovered log directories, sorted oldest-to-newest.
+func dedupeEntries(entries []Entry) []Entry {
+	if len(entries) <= 1 {
+		return entries
+	}
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if e.ID != "" {
+			key := e.ID + ":" + e.Timestamp
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// LoadEntries loads entries across discovered log directories (including rotated `.1` backups),
+// deduplicated and sorted oldest-to-newest.
 func LoadEntries(explicitDataDir string, errorsOnly bool) ([]Entry, []string, error) {
 	dirs := DiscoverLogDirs(explicitDataDir)
 	if len(dirs) == 0 {
@@ -436,19 +456,22 @@ func LoadEntries(explicitDataDir string, errorsOnly bool) ([]Entry, []string, er
 	var all []Entry
 	var usedFiles []string
 	for _, d := range dirs {
-		p := filepath.Join(d, fileName)
-		entries, err := readJSONLFile(p)
-		if err == nil && len(entries) > 0 {
-			all = append(all, entries...)
-			usedFiles = append(usedFiles, p)
+		for _, p := range []string{filepath.Join(d, fileName+".1"), filepath.Join(d, fileName)} {
+			entries, err := readJSONLFile(p)
+			if err == nil && len(entries) > 0 {
+				all = append(all, entries...)
+				usedFiles = append(usedFiles, p)
+			}
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
-	return all, usedFiles, nil
+	return dedupeEntries(all), usedFiles, nil
 }
 
 // LoadRecentEntries loads up to `maxTail` recent entries across discovered log directories by seeking near EOF
-// instead of parsing multi-megabyte JSONL files from byte 0. When `maxTail <= 0`, all entries are loaded.
+// instead of parsing multi-megabyte JSONL files from byte 0. When a current log file was recently rotated and
+// holds fewer than `maxTail` entries, it backfills the remainder from the rotated `.1` backup.
+// When `maxTail <= 0`, all entries are loaded.
 func LoadRecentEntries(explicitDataDir string, errorsOnly bool, maxTail int) ([]Entry, []string, error) {
 	if maxTail <= 0 {
 		return LoadEntries(explicitDataDir, errorsOnly)
@@ -465,13 +488,25 @@ func LoadRecentEntries(explicitDataDir string, errorsOnly bool, maxTail int) ([]
 	var usedFiles []string
 	for _, d := range dirs {
 		p := filepath.Join(d, fileName)
-		entries, err := readJSONLTailEntries(p, maxTail)
-		if err == nil && len(entries) > 0 {
-			all = append(all, entries...)
+		curEntries, err := readJSONLTailEntries(p, maxTail)
+		if err != nil {
+			curEntries = nil
+		}
+		curEntries = dedupeEntries(curEntries)
+		if len(curEntries) < maxTail {
+			bak := filepath.Join(d, fileName+".1")
+			if bakEntries, bErr := readJSONLTailEntries(bak, maxTail); bErr == nil && len(bakEntries) > 0 {
+				all = append(all, bakEntries...)
+				usedFiles = append(usedFiles, bak)
+			}
+		}
+		if len(curEntries) > 0 {
+			all = append(all, curEntries...)
 			usedFiles = append(usedFiles, p)
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
+	all = dedupeEntries(all)
 	if len(all) > maxTail {
 		all = all[len(all)-maxTail:]
 	}
