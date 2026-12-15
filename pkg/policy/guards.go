@@ -271,7 +271,7 @@ func isSafeRemoteDataPipe(match string) bool {
 // searchPatternArgsRE spans a search command plus its quoted pattern arguments within one shell segment.
 // Double-quoted patterns containing `$(` or backticks are excluded: the shell expands them, so they still run.
 var (
-	searchPatternArgsRE = regexp.MustCompile(`(?i)\b(?:[ef]?grep|rg|findstr|select-string|sls)(?:\.exe)?\b(?:[^\n;&|'"]*(?:'[^']*'|"[^"$` + "`" + `]*"))+`)
+	searchPatternArgsRE = regexp.MustCompile(`(?i)\b(?:[ef]?grep|rg|findstr|select-string|sls)(?:\.exe)?\b(?:[^\n;&|<>'"]*(?:'[^']*'|"[^"$` + "`" + `]*"))+`)
 	quotedArgRE         = regexp.MustCompile(`'[^']*'|"[^"]*"`)
 )
 
