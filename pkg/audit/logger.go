@@ -367,6 +367,18 @@ func SummarizeFailedOps(traces []sandbox.OpTrace) string {
 	return s
 }
 
+// clipLine cuts s to at most n bytes on a UTF-8 boundary, keeping a trailing ` (+N more)` from SummarizeFailedOps.
+func clipLine(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	suffix := ""
+	if i := strings.LastIndex(s, " (+"); i > 0 && strings.HasSuffix(s, " more)") {
+		s, suffix = s[:i], s[i:]
+	}
+	return output.SliceUTF8Bytes(s, n) + "..." + suffix
+}
+
 func firstNonEmptyLine(s string) string {
 	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
@@ -420,6 +432,16 @@ func PayloadKeyLengths(payloads map[string]string) map[string]int {
 	return out
 }
 
+// PluginDataDirs lists every AgyPTC plugin data directory under home, by priority; the last is the fallback cache.
+func PluginDataDirs(home string) []string {
+	return []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "plugin_data", "agy-ptc"),
+		filepath.Join(home, ".gemini", "antigravity", "plugin_data", "agy-ptc"),
+		filepath.Join(home, ".gemini", "config", "plugin_data", "agy-ptc"),
+		filepath.Join(home, ".gemini", "cache", "agy-ptc"),
+	}
+}
+
 // DiscoverLogDirs returns candidate AgyPTC / MCPlex log directories ordered by priority.
 // When explicitDataDir is non-empty, only that directory is inspected so tests and isolated runs never mix with global logs.
 func DiscoverLogDirs(explicitDataDir string) []string {
@@ -436,11 +458,9 @@ func DiscoverLogDirs(explicitDataDir string) []string {
 	}
 	h := homeDir()
 	if h != "" {
-		candidates = append(candidates,
-			filepath.Join(h, ".gemini", "antigravity-cli", "plugin_data", "agy-ptc", "logs"),
-			filepath.Join(h, ".gemini", "antigravity", "plugin_data", "agy-ptc", "logs"),
-			filepath.Join(h, ".gemini", "cache", "agy-ptc", "logs"),
-		)
+		for _, d := range PluginDataDirs(h) {
+			candidates = append(candidates, filepath.Join(d, "logs"))
+		}
 	}
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
 		candidates = append(candidates, filepath.Join(cfgDir, "mcplex", "logs"))
@@ -750,18 +770,11 @@ func FormatLogs(entries []Entry, usedFiles []string, tail int, runID string) str
 			e.ID, e.Status, e.DurationMs, e.HostOps, e.FailedOps, e.Timestamp, cat, e.Title)
 		if e.ErrorMessage != "" {
 			firstLine := strings.SplitN(strings.TrimSpace(e.ErrorMessage), "\n", 2)[0]
-			if len(firstLine) > 120 {
-				firstLine = firstLine[:120] + "..."
-			}
-			fmt.Fprintf(&b, "      └─ error: %s\n", firstLine)
+			fmt.Fprintf(&b, "      └─ error: %s\n", clipLine(firstLine, 120))
 		} else if e.FailedOps > 0 {
 			for _, tr := range e.Traces {
 				if tr.Status == "error" {
-					errLine := tr.Error
-					if len(errLine) > 110 {
-						errLine = errLine[:110] + "..."
-					}
-					fmt.Fprintf(&b, "      └─ caught op error [%s]: %s\n", tr.Capability, errLine)
+					fmt.Fprintf(&b, "      └─ caught op error [%s]: %s\n", tr.Capability, clipLine(tr.Error, 110))
 				}
 			}
 		}

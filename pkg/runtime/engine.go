@@ -1147,10 +1147,7 @@ func (e *Engine) readWorkspaceHintSet() *workspace.WorkspaceSet {
 		dirs = append(dirs, e.dataDir)
 	}
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		dirs = append(dirs,
-			filepath.Join(h, ".gemini", "antigravity-cli", "plugin_data", "agy-ptc"),
-			filepath.Join(h, ".gemini", "antigravity", "plugin_data", "agy-ptc"),
-		)
+		dirs = append(dirs, audit.PluginDataDirs(h)...)
 	}
 	for _, d := range dirs {
 		raw, err := os.ReadFile(filepath.Join(d, "active-workspace.json"))

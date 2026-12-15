@@ -197,6 +197,34 @@ func TestClassifyErrorSkipsSecondaryShellCancelTrace(t *testing.T) {
 	}
 }
 
+func TestDiscoverLogDirsIncludesConfigPluginData(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("MCPLEX_DATA_DIR", "")
+	logs := filepath.Join(fakeHome, ".gemini", "config", "plugin_data", "agy-ptc", "logs")
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range DiscoverLogDirs("") {
+		if strings.EqualFold(filepath.Clean(d), filepath.Clean(logs)) {
+			return
+		}
+	}
+	t.Fatalf("expected DiscoverLogDirs(\"\") to include %q", logs)
+}
+
+func TestClipLineKeepsUTF8AndMoreSuffix(t *testing.T) {
+	if got := clipLine("short", 10); got != "short" {
+		t.Fatalf("got %q", got)
+	}
+	cn := strings.Repeat("系统找不到指定的文件", 4) // 3-byte runes: a byte cut would split one
+	got := clipLine("fs.read: "+cn+" (+2 more)", 40)
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "... (+2 more)") {
+		t.Fatalf("expected valid UTF-8 with kept suffix, got %q", got)
+	}
+}
+
 func TestSummarizeFailedOps(t *testing.T) {
 	cases := []struct {
 		name   string
