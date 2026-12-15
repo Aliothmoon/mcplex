@@ -33,7 +33,7 @@ var docTopics = []DocTopic{
 ### Core Rules for ` + "`exec`" + `
 - Write a **top-level ` + "`async`" + ` TypeScript body** (` + "`await`" + `, ` + "`print()`/`console.log()`" + `, ` + "`return`" + ` work directly; do **not** wrap in ` + "`async function main() {}`" + `).
 - Put multiline replacement text/templates in ` + "`payloads: { key: \"...\" }`" + ` and reference ` + "`P.key`" + ` / ` + "`payloads.key`" + ` to avoid JSON escaping issues.
-- Parallelize independent calls with ` + "`await Promise.all([...])`" + ` — every async host op runs in its own Go goroutine in true parallel.
+- Parallelize independent calls with ` + "`await Promise.all([...])`" + ` — every async host op runs in its own Go goroutine in true parallel. Each exec is capped at **400 host calls** (including ` + "`state.*`" + `); batch with ` + "`fs.tree`" + ` / ` + "`fs.cat`" + ` / ` + "`ast.outlines`" + ` / ` + "`sh.checks`" + ` instead of per-item loops.
 - Always call ` + "`await t.commit()`" + ` to keep transaction edits; uncommitted ` + "`tx`" + ` auto-rolls back when the script exits.
 - For multiline diffs/logs/code, prefer ` + "`print(...)`" + ` without ` + "`return`" + ` (raw unescaped output); use ` + "`return { ... }`" + ` for compact JSON objects.
 - Oversized output auto-spills in memory to ` + "`state.get('__result_N')`" + ` (` + "`'__last_result'`" + ` aliases latest). Page with ` + "`print(state.page('__result_N', 2))`" + ` (` + "`-1`" + ` = last page).`,

@@ -334,6 +334,49 @@ func ClassifyError(phase, msg string, traces []sandbox.OpTrace) string {
 	return "runtime_error"
 }
 
+const maxSummaryErrorBytes = 240
+
+// SummarizeFailedOps renders `<capability>: <error> (+N more)` from the trace ClassifyError keys on
+// (last non-cancel failure, else last failure) so ErrorMessage and ErrorCategory agree.
+// Multi-line or long trace errors are reduced to a UTF-8-safe single-line excerpt so `(+N more)` stays
+// visible in single-line log views and emitted events stay compact.
+func SummarizeFailedOps(traces []sandbox.OpTrace) string {
+	var pick *sandbox.OpTrace
+	n := 0
+	for i := range traces {
+		t := &traces[i]
+		if t.Status != "error" {
+			continue
+		}
+		n++
+		if pick == nil || !isSecondaryCancelTrace(*t) || isSecondaryCancelTrace(*pick) {
+			pick = t
+		}
+	}
+	if pick == nil {
+		return ""
+	}
+	msg := firstNonEmptyLine(pick.Error)
+	if len(msg) > maxSummaryErrorBytes {
+		msg = output.SliceUTF8Bytes(msg, maxSummaryErrorBytes) + "..."
+	}
+	s := pick.Capability + ": " + msg
+	if n > 1 {
+		s += fmt.Sprintf(" (+%d more)", n-1)
+	}
+	return s
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
 func isEditCapability(capName string) bool {
 	return capName == "t.edit" || capName == "tx._edit" ||
 		strings.HasPrefix(capName, "edit.") || strings.HasPrefix(capName, "tx.")

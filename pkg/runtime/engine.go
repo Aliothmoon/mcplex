@@ -826,11 +826,12 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 	formatted, autoSpilled := formatSuccessEnvelope(res, store, sid, maxOutBytes)
 
 	statusTag := "ok"
-	errCat := ""
+	errCat, errMsg := "", ""
 	if failedOps > 0 {
 		// Even if guest JS caught the error via try/catch, record it as partial_op_error so friction is visible!
 		statusTag = "partial_op_error"
 		errCat = audit.ClassifyError("", "", res.Traces)
+		errMsg = audit.SummarizeFailedOps(res.Traces)
 	}
 	e.auditor.Record(audit.Entry{
 		ID:            runID,
@@ -840,6 +841,7 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 		Title:         title,
 		Status:        statusTag,
 		ErrorCategory: errCat,
+		ErrorMessage:  errMsg,
 		DurationMs:    res.DurationMs,
 		HostOps:       len(res.Traces),
 		FailedOps:     failedOps,
@@ -865,6 +867,7 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 			Workspaces: wsNames,
 			Title:      title,
 			Status:     statusTag,
+			Error:      errMsg,
 			DurationMs: res.DurationMs,
 			HostOps:    len(res.Traces),
 			Ops:        tracesToOpItems(res.Traces),

@@ -318,8 +318,16 @@ func TestAuditLoggingErrorSerializationAliasesAndNonGitStatus(t *testing.T) {
 	statsText := audit.FormatStats(allEntries)
 	logsText := audit.FormatLogs(errEntries, usedFiles, 10, "")
 	detailText := audit.FormatLogs(allEntries, usedFiles, 10, errEntries[1].ID)
-	if !strings.Contains(statsText, "unknown_method_or_type") || !strings.Contains(logsText, "caught op error") || !strings.Contains(detailText, "totallyMadeUpMethod") {
+	if !strings.Contains(statsText, "unknown_method_or_type") || !strings.Contains(logsText, "error: fs.read: ") || !strings.Contains(detailText, "totallyMadeUpMethod") {
 		t.Fatalf("unexpected audit reports:\nSTATS:\n%s\nLOGS:\n%s\nDETAIL:\n%s", statsText, logsText, detailText)
+	}
+	// partial_op_error entries must carry a summarized ErrorMessage (mcplex#1).
+	for _, e := range errEntries {
+		if e.Status == "partial_op_error" {
+			if !strings.HasPrefix(e.ErrorMessage, "fs.read: ") || !strings.Contains(e.ErrorMessage, "does_not_exist.txt") {
+				t.Fatalf("expected partial_op_error ErrorMessage summarizing fs.read failure, got %q", e.ErrorMessage)
+			}
+		}
 	}
 }
 

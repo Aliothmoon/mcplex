@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 )
@@ -193,6 +194,54 @@ func TestClassifyErrorSkipsSecondaryShellCancelTrace(t *testing.T) {
 	got := ClassifyError("runtime", "NotFound: search.rg: scripts/device/test_container.py not found", traces)
 	if got != "not_found" {
 		t.Fatalf("expected primary 'not_found' category instead of secondary shell cancel, got %q", got)
+	}
+}
+
+func TestSummarizeFailedOps(t *testing.T) {
+	cases := []struct {
+		name   string
+		traces []sandbox.OpTrace
+		want   string
+	}{
+		{"none", []sandbox.OpTrace{{Capability: "fs.read", Status: "ok"}}, ""},
+		{"single", []sandbox.OpTrace{
+			{Capability: "fs.read", Status: "ok"},
+			{Capability: "fs.list", Status: "error", Kind: "NotFound", Error: "a/ not found"},
+		}, "fs.list: a/ not found"},
+		{"last primary wins like ClassifyError", []sandbox.OpTrace{
+			{Capability: "fs.list", Status: "error", Kind: "NotFound", Error: "a/ not found"},
+			{Capability: "edit.apply", Status: "error", Kind: "NoMatch", Error: "target not found"},
+		}, "edit.apply: target not found (+1 more)"},
+		{"skips sibling cancel", []sandbox.OpTrace{
+			{Capability: "search.rg", Status: "error", Kind: "NotFound", Error: "x.cc not found"},
+			{Capability: "git.log", Status: "error", Kind: "Error", Error: "git log timed out: context canceled"},
+			{Capability: "sh.run", Status: "canceled", Kind: "Canceled", Error: "context canceled"},
+		}, "search.rg: x.cc not found (+1 more)"},
+		{"all cancels falls back to last", []sandbox.OpTrace{
+			{Capability: "git.log", Status: "error", Kind: "Error", Error: "context canceled"},
+			{Capability: "git.status", Status: "error", Kind: "Error", Error: "git status: context canceled"},
+		}, "git.status: git status: context canceled (+1 more)"},
+		{"multiline error keeps first line and (+N more)", []sandbox.OpTrace{
+			{Capability: "fs.read", Status: "error", Kind: "NotFound", Error: "a.go not found"},
+			{Capability: "edit.apply", Status: "error", Kind: "NoMatch", Error: "hunk 1: target not found; closest L47-50:\n  - target (1): foo\n  + file L48: bar"},
+		}, "edit.apply: hunk 1: target not found; closest L47-50: (+1 more)"},
+	}
+	for _, c := range cases {
+		if got := SummarizeFailedOps(c.traces); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+	// Long UTF-8 error text must truncate cleanly on rune boundaries and retain (+1 more).
+	longZh := strings.Repeat("中文错误", 40) // 480 bytes
+	gotLong := SummarizeFailedOps([]sandbox.OpTrace{
+		{Capability: "fs.read", Status: "error", Kind: "NotFound", Error: "x"},
+		{Capability: "fs.read", Status: "error", Kind: "Error", Error: longZh},
+	})
+	if !strings.HasPrefix(gotLong, "fs.read: ") || !strings.HasSuffix(gotLong, "... (+1 more)") || strings.Contains(gotLong, "\n") {
+		t.Fatalf("unexpected truncated summary: %q", gotLong)
+	}
+	if !utf8.ValidString(gotLong) {
+		t.Fatalf("truncated summary produced invalid UTF-8: %q", gotLong)
 	}
 }
 
