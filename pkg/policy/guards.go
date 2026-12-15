@@ -268,7 +268,28 @@ func isSafeRemoteDataPipe(match string) bool {
 	return checkedAny
 }
 
+// searchPatternArgsRE spans a search command plus its quoted pattern arguments within one shell segment.
+// Double-quoted patterns containing `$(` or backticks are excluded: the shell expands them, so they still run.
+var (
+	searchPatternArgsRE = regexp.MustCompile(`(?i)\b(?:[ef]?grep|rg|findstr|select-string|sls)(?:\.exe)?\b(?:[^\n;&|'"]*(?:'[^']*'|"[^"$` + "`" + `]*"))+`)
+	quotedArgRE         = regexp.MustCompile(`'[^']*'|"[^"]*"`)
+)
+
+// maskSearchPatterns blanks quoted grep/rg/findstr/Select-String patterns so text they only MATCH
+// (`ps | grep -E 'curl|wget|node'`) never trips a guard; `rg --pre <cmd>` executes, so it is left intact.
+func maskSearchPatterns(s string) string {
+	return searchPatternArgsRE.ReplaceAllStringFunc(s, func(span string) string {
+		if strings.Contains(strings.ToLower(span), "--pre") {
+			return span
+		}
+		return quotedArgRE.ReplaceAllStringFunc(span, func(q string) string {
+			return q[:1] + strings.Repeat("_", len(q)-2) + q[len(q)-1:]
+		})
+	})
+}
+
 func matchRawCommandRules(s string) string {
+	s = maskSearchPatterns(s)
 	for _, r := range rawCommandRules {
 		if r.veto == nil {
 			if r.re.MatchString(s) {

@@ -122,3 +122,41 @@ func TestEncodingForWindowsCodePage(t *testing.T) {
 		}
 	}
 }
+
+func utf16LE(s string, bom bool) []byte {
+	var out []byte
+	if bom {
+		out = append(out, 0xFF, 0xFE)
+	}
+	for _, r := range s {
+		if r > 0xFFFF {
+			panic("test helper handles BMP only")
+		}
+		out = append(out, byte(r), byte(r>>8))
+	}
+	return out
+}
+
+func TestExplicitUTF16Labels(t *testing.T) {
+	for _, label := range []string{"utf16le", "utf-16le", "UTF_16LE", "utf16", "utf-16be", "utf16be"} {
+		if err := ValidateLabel(label); err != nil {
+			t.Errorf("ValidateLabel(%q) = %v", label, err)
+		}
+	}
+	want := "hi 世界\n"
+	for _, bom := range []bool{false, true} {
+		res, err := DecodeStream(utf16LE(want, bom), "utf16le")
+		if err != nil || res.Text != want || res.Encoding != "utf-16le" {
+			t.Fatalf("DecodeStream(utf16le, bom=%v) = %+v, %v", bom, res, err)
+		}
+	}
+	be := []byte{0x00, 'o', 0x00, 'k'}
+	if res, err := DecodeStream(be, "utf-16be"); err != nil || res.Text != "ok" {
+		t.Fatalf("DecodeStream(utf-16be) = %+v, %v", res, err)
+	}
+	// BOM-less UTF-16 files are full of NUL bytes; an explicit label must not reject them as binary.
+	res, ok, err := DecodeFileText(utf16LE(want, false), "utf-16le")
+	if err != nil || !ok || res.Text != want {
+		t.Fatalf("DecodeFileText(utf-16le) = %+v, ok=%v, err=%v", res, ok, err)
+	}
+}

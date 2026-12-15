@@ -15,6 +15,7 @@ import (
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // EnvFallbackEncoding overrides automatic non-UTF-8 fallback decoding.
@@ -43,7 +44,7 @@ func ValidateLabel(label string) error {
 		return nil
 	}
 	if _, _, ok := Lookup(s); !ok {
-		return fmt.Errorf("unsupported encoding %q (try utf-8, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866, or none)", label)
+		return fmt.Errorf("unsupported encoding %q (try utf-8, utf-16le, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866, or none)", label)
 	}
 	return nil
 }
@@ -55,6 +56,11 @@ func Lookup(label string) (encoding.Encoding, string, bool) {
 	switch norm {
 	case "", "auto", "utf-8", "utf8":
 		return nil, "utf-8", true
+	// A BOM, when present, overrides the byte order (e.g. wsl.exe / PowerShell emit BOM-less UTF-16LE).
+	case "utf-16le", "utf16le", "utf-16", "utf16":
+		return unicode.UTF16(unicode.LittleEndian, unicode.UseBOM), "utf-16le", true
+	case "utf-16be", "utf16be":
+		return unicode.UTF16(unicode.BigEndian, unicode.UseBOM), "utf-16be", true
 	case "gbk", "gb2312", "gb18030", "cp936", "ms936", "windows-936", "x-gbk":
 		return simplifiedchinese.GB18030, "gbk", true
 	case "shift-jis", "shiftjis", "sjis", "cp932", "ms932", "windows-31j":
@@ -252,7 +258,7 @@ func DecodeStream(raw []byte, explicitEncoding string) (DecodeResult, error) {
 		}
 		enc, name, ok := Lookup(exp)
 		if !ok {
-			return DecodeResult{}, fmt.Errorf("unsupported encoding %q (try utf-8, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866)", explicitEncoding)
+			return DecodeResult{}, fmt.Errorf("unsupported encoding %q (try utf-8, utf-16le, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866)", explicitEncoding)
 		}
 		if enc == nil {
 			// Explicit utf-8
@@ -324,9 +330,10 @@ func DecodeFileText(raw []byte, explicitEncoding string) (DecodeResult, bool, er
 		}
 		enc, name, ok := Lookup(exp)
 		if !ok {
-			return DecodeResult{}, false, fmt.Errorf("unsupported encoding %q (try utf-8, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866)", explicitEncoding)
+			return DecodeResult{}, false, fmt.Errorf("unsupported encoding %q (try utf-8, utf-16le, gbk, shift_jis, euc-kr, big5, windows-1252, ibm866)", explicitEncoding)
 		}
-		if LooksBinary(raw) {
+		// UTF-16 text is full of NUL bytes, so the binary sniff only applies to byte-oriented charsets.
+		if !strings.HasPrefix(name, "utf-16") && LooksBinary(raw) {
 			return DecodeResult{}, false, nil
 		}
 		dec, dErr := enc.NewDecoder().Bytes(raw)

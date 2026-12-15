@@ -190,6 +190,18 @@ func resolveSymbol(syms []SymbolInfo, query, rel string) (SymbolInfo, error) {
 		}
 	}
 	if len(hits) > 1 {
+		// Qualifiers match any enclosing container, so `Outer.Inner` also hits Inner's constructor;
+		// a unique hit whose own qualified name equals the query (the form Ambiguous suggests) wins.
+		want := strings.Join(parts, sep)
+		var exact []SymbolInfo
+		for _, h := range hits {
+			if qualifiedName(syms, h, sep) == want {
+				exact = append(exact, h)
+			}
+		}
+		if len(exact) == 1 {
+			return exact[0], nil
+		}
 		var withBody []SymbolInfo
 		for _, h := range hits {
 			if h.hasBraces {

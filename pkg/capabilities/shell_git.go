@@ -1243,7 +1243,7 @@ func runReadOnlyGit(ctx context.Context, cwd string, gitArgs []string) (string, 
 	stderr := newLimitedSyncBuffer(64 * 1024)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Run(); err != nil && !isDiffCheckFindings(sub, gitArgs, err, stderr.String()) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return "", 0, fmt.Errorf("git %s canceled: %w", sub, ctx.Err())
 		}
@@ -1275,6 +1275,21 @@ func runReadOnlyGit(ctx context.Context, cwd string, gitArgs []string) (string, 
 }
 
 const maxGitOutputBytes = 256 * 1024
+
+// isDiffCheckFindings reports `git diff --check` exiting 2 with whitespace findings on stdout:
+// the findings are the result, not a failure.
+func isDiffCheckFindings(sub string, gitArgs []string, err error, stderr string) bool {
+	var exitErr *exec.ExitError
+	if sub != "diff" || !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || strings.TrimSpace(stderr) != "" {
+		return false
+	}
+	for _, a := range gitArgs {
+		if a == "--check" {
+			return true
+		}
+	}
+	return false
+}
 
 // warnTruncatedOutput names the op whose command output lost its middle (result field `truncated` = bytes dropped).
 func warnTruncatedOutput(env *sandbox.ExecutionEnv, op string, res map[string]any) {
@@ -1463,7 +1478,7 @@ var (
 		"oneline": "--oneline", "stat": "--stat", "shortstat": "--shortstat", "numstat": "--numstat",
 		"nameOnly": "--name-only", "nameStatus": "--name-status", "staged": "--cached", "cached": "--cached",
 		"all": "--all", "noMerges": "--no-merges", "merges": "--merges", "firstParent": "--first-parent",
-		"patch": "-p", "graph": "--graph", "reverse": "--reverse",
+		"patch": "-p", "graph": "--graph", "reverse": "--reverse", "check": "--check",
 		"ignoreCase": "-i", "regexpIgnoreCase": "--regexp-ignore-case",
 		"extendedRegexp": "-E", "fixedStrings": "-F",
 	}
