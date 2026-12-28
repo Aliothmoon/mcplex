@@ -46,8 +46,8 @@ const delMidArgs = `(?:[^\s=:,\n;&|]` + seg + `*\s)?`
 // `-Format`, `-Confirm`, `-ErrorAction`, `-ProviderName`, or Go `-cpuprofile` from matching `-rf`.
 const (
 	rmShortChars = `[dfirvxpw]`
-	psRecFlag    = `-r(?:e(?:c(?:u(?:r(?:s(?:e|ive)?)?)?)?)?)?`
-	psForceFlag  = `-f(?:o(?:r(?:c(?:e)?)?)?)?`
+	psRecFlag    = `-r(?:e(?:c(?:u(?:r(?:s(?:e|ive)?)?)?)?)?)?(?::(?:\$?true|1))?`
+	psForceFlag  = `-f(?:o(?:r(?:c(?:e)?)?)?)?(?::(?:\$?true|1))?`
 	rmBothShort  = `-` + rmShortChars + `*(?:r` + rmShortChars + `*f|f` + rmShortChars + `*r)` + rmShortChars + `*`
 	rmRecFlag    = `(?:--recursive|-` + rmShortChars + `*r` + rmShortChars + `*|` + psRecFlag + `)`
 	rmForceFlag  = `(?:--force|-` + rmShortChars + `*f` + rmShortChars + `*|` + psForceFlag + `)`
@@ -85,7 +85,7 @@ var rawCommandRules = []commandRule{
 	rule("recursive delete",
 		`(?i)`+delVerbPrefix+`(?:remove-item|ri|rmdir|rd|del|erase)(?:\.exe)?\s+`+delMidArgs+psForceOrLng+`\s+(?:`+seg+`*\s)?`+psRecOrLong+`(?:$|[^a-z0-9_-])`),
 	rule("recursive delete",
-		`(?i)`+delVerbPrefix+`(?:rd|rmdir|del|erase)(?:\.exe)?\s+`+delMidArgs+`/s(?:$|[\s"'`+"`"+`;&|)]|/[a-z](?:$|[\s"'`+"`"+`;&|)]))`),
+		`(?i)`+delVerbPrefix+`(?:rd|rmdir|del|erase)(?:\.exe)?\s+`+delMidArgs+`(?:/[a-z])*/s(?:/[a-z])*(?:$|[\s"'`+"`"+`;&|)])`),
 	rule("recursive delete",
 		`(?i)`+delVerbPrefix+`find(?:\.exe)?\s+`+delMidArgs+`-delete(?:$|[^a-z0-9_-])`),
 	// power off/reboot is checked structurally in containsPowerOrRebootCommand so grep/rg/log patterns like 'vm02|Reboot|shutdown' never false-positive.
@@ -93,7 +93,7 @@ var rawCommandRules = []commandRule{
 
 	// --- POSIX native: disks, devices, system files, remote code ---
 	rule("disk tool", `(?i)\b(?:mkfs(?:\.[a-z0-9]+)?|fdisk|sfdisk|parted|wipefs|diskpart)\b`),
-	rule("raw device write", `(?i)\bdd\b`+seg+`*\bof=["']?/dev/`),
+	ruleVeto("raw device write", `(?i)\bdd\b`+seg+`*\bof=["']?/dev/[^\s"'`+"`"+`;&|]*`, isDevNullDDWrite),
 	rule("raw device write", `>\s*["']?/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk)`),
 	rule("system file write", `(?:>|\btee\b`+seg+`*\s)\s*["']?/etc/`),
 	rule("recursive chmod/chown on / or ~", `(?i)\b(?:chmod|chown|chgrp)\s+(?:`+seg+`*\s)?(?:-[a-z]*R[a-z]*|--recursive)\s+(?:`+seg+`*\s)?["']?(?:/|~/?)["']?(?:\s|$)`),
@@ -106,7 +106,7 @@ var rawCommandRules = []commandRule{
 	rule("runs encoded code", `(?i)\bbase64\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python[0-9.]*|perl|iex)\b`),
 
 	// --- PowerShell / cmd ---
-	rule("runs encoded code", `(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`+seg+`*\s-(?:e|ec|en|enc|encodedcommand)\s`),
+	ruleVeto("runs encoded code", `(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`+seg+`*\s-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`, isPwshEncodedFlagAfterCommandOrFile),
 	rule("execution policy bypass", `(?i)\bset-executionpolicy\b`+seg+`*\b(?:bypass|unrestricted)\b`),
 	rule("disk wipe", `(?i)\b(?:format-volume|clear-disk|initialize-disk|remove-partition)\b`),
 	rule("disk format", `(?i)\bformat(?:\.com)?\s+[a-z]:`),
@@ -177,7 +177,121 @@ var (
 	safePythonModRE    = regexp.MustCompile(`(?i)^-m\s+(?:json(?:\.tool)?|base64|pprint)\b`)
 	safeInlineFlagRE   = regexp.MustCompile(`(?i)^(?:-[a-zA-Z]*[cep]|--eval)\s+`)
 	unsafeInlineExecRE = regexp.MustCompile(`(?i)\b(?:exec|eval|compile|__import__|subprocess|system|popen|spawn|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
+	ddOfDevTargetRE    = regexp.MustCompile(`(?i)\bof=["']?(/dev/[^\s"'` + "`" + `;&|]*)["']?`)
+	pwshCmdOrFileRE    = regexp.MustCompile(`(?i)\s-(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|f(?:i(?:l(?:e)?)?)?)(?:\s|$)`)
+	pwshVerbTokenRE    = regexp.MustCompile(`(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`)
+	pwshEncFlagRE      = regexp.MustCompile(`(?i)\s-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`)
 )
+
+func isDevNullDDWrite(match string) bool {
+	// Veto ONLY when every `of=/dev/...` in the matched dd segment targets `/dev/null`
+	// so `dd if=/dev/zero of=/dev/sda # of=/dev/null` is never vetoed.
+	submatches := ddOfDevTargetRE.FindAllStringSubmatch(match, -1)
+	if len(submatches) == 0 {
+		return false
+	}
+	for _, sm := range submatches {
+		if !strings.EqualFold(sm[1], "/dev/null") {
+			return false
+		}
+	}
+	return true
+}
+
+func isPwshEncodedFlagAfterCommandOrFile(match string) bool {
+	// Check EVERY `-e...` occurrence in match against its nearest preceding `pwsh`/`powershell` verb.
+	// Veto ONLY if EVERY `-e...` occurrence comes after `-Command`/`-c`/`-File`/`-f` of its own pwsh verb.
+	// Thus `pwsh -EncodedCommand SQBFAFgA # -c -e x` and
+	// `pwsh -NoProfile -Command "pwsh -EncodedCommand SQBFAFgA -Command 'node -e 1'"` are NOT vetoed!
+	flagLocs := pwshEncFlagRE.FindAllStringIndex(match, -1)
+	if len(flagLocs) == 0 {
+		return false
+	}
+	for _, fl := range flagLocs {
+		beforeFlag := match[:fl[0]]
+		verbLocs := pwshVerbTokenRE.FindAllStringIndex(beforeFlag, -1)
+		if len(verbLocs) == 0 {
+			return false
+		}
+		lastVerbEnd := verbLocs[len(verbLocs)-1][1]
+		if !pwshCmdOrFileRE.MatchString(beforeFlag[lastVerbEnd:]) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSafeLeadingInterpFlags(interp, rest string) string {
+	// Strip safe leading interpreter options before `-c`/`-e`/`-m` (e.g. `python -I -u -B -X utf8 -c ...`).
+	// Python short flags are matched case-sensitively so lowercase `-i` (interactive REPL, which runs stdin)
+	// is NEVER treated as safe `-I` (isolated mode).
+	for {
+		fields := strings.Fields(rest)
+		if len(fields) < 2 {
+			return rest
+		}
+		tok := fields[0]
+		if !strings.HasPrefix(tok, "-") {
+			return rest
+		}
+		if safeInlineFlagRE.MatchString(rest) || (strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest)) {
+			return rest
+		}
+		low := strings.ToLower(tok)
+		skip := 0
+		switch {
+		case strings.HasPrefix(interp, "python"):
+			switch tok {
+			case "-I", "-u", "-B", "-E", "-s", "-S", "-O", "-OO", "-q", "-v", "-P":
+				skip = 1
+			case "-X", "-W":
+				if len(fields) >= 3 {
+					skip = 2
+				}
+			default:
+				if strings.HasPrefix(tok, "-X") && len(tok) > 2 {
+					skip = 1
+				} else if len(tok) > 1 && tok[1] != '-' && strings.IndexAny(tok[1:], "cmi") < 0 {
+					allSafe := true
+					for _, r := range tok[1:] {
+						if !strings.ContainsRune("IuBESsOqvP", r) {
+							allSafe = false
+							break
+						}
+					}
+					if allSafe {
+						skip = 1
+					}
+				}
+			}
+		case interp == "node":
+			switch low {
+			case "--no-warnings", "--no-deprecation", "--trace-warnings":
+				skip = 1
+			default:
+				if strings.HasPrefix(low, "--input-type=") {
+					skip = 1
+				} else if low == "--input-type" && len(fields) >= 3 {
+					skip = 2
+				}
+			}
+		case interp == "perl" || interp == "ruby":
+			if tok == "-w" || tok == "-l" || tok == "-n" || tok == "-p" {
+				skip = 1
+			}
+		}
+		if skip == 0 {
+			return rest
+		}
+		for s := 0; s < skip; s++ {
+			pos := strings.Index(rest, fields[s])
+			if pos < 0 {
+				return rest
+			}
+			rest = strings.TrimSpace(rest[pos+len(fields[s]):])
+		}
+	}
+}
 
 // isSafeRemoteDataPipe vetoes the `runs remote code` guard ONLY when a curl/wget response is piped into
 // an explicit local data-parsing snippet (`python -c "import sys,json; ..."`, `python -m json.tool`,
@@ -253,7 +367,7 @@ func isSafeRemoteDataPipe(match string) bool {
 			return false
 		}
 		interp := strings.ToLower(m[1])
-		rest := strings.TrimSpace(m[2])
+		rest := stripSafeLeadingInterpFlags(interp, strings.TrimSpace(m[2]))
 		if strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest) {
 			continue
 		}
@@ -268,24 +382,402 @@ func isSafeRemoteDataPipe(match string) bool {
 	return checkedAny
 }
 
-// searchPatternArgsRE spans a search command plus its quoted pattern arguments within one shell segment.
-// Double-quoted patterns containing `$(` or backticks are excluded: the shell expands them, so they still run.
+// maskSearchPatterns blanks ONLY safe data arguments at verified command positions:
+//  1. Quoted pattern arguments of search verbs (`grep`/`egrep`/`fgrep`/`rg`/`findstr`/`Select-String`/`sls`
+//     or `git grep`), never file-path targets or `--pre` commands, and never double-quoted strings with `$(` or backticks.
+//  2. Quoted message/search text of `git commit -m`, `git log --grep`, and `echo` / `Write-Output` / `Write-Host`
+//     (when no redirection is present on the segment and no `$(` / backticks appear in double quotes).
+//  3. Purely read-only `Test-Path` arguments targeting `.ssh/authorized_keys` (single path, no comma array, no redirect).
+//
+// Crucially, every check is anchored to the segment's command verb (skipping transparent wrappers like `env`/`sudo`),
+// so `ssh host-rg "rm -rf /"` or `env X=rg bash -c "rm -rf /"` are NEVER masked!
 var (
-	searchPatternArgsRE = regexp.MustCompile(`(?i)\b(?:[ef]?grep|rg|findstr|select-string|sls)(?:\.exe)?\b(?:[^\n;&|<>'"]*(?:'[^']*'|"[^"$` + "`" + `]*"))+`)
-	quotedArgRE         = regexp.MustCompile(`'[^']*'|"[^"]*"`)
+	searchVerbs = map[string]bool{
+		"grep": true, "egrep": true, "fgrep": true, "rg": true,
+		"findstr": true, "select-string": true, "sls": true,
+	}
+	searchPatternValueFlags = map[string]bool{
+		"-e": true, "--regexp": true, "-pattern": true,
+	}
+	// Single-dash POSIX/rg short flags that consume a following value token (matched case-sensitively so
+	// boolean `-F`, `-a`, `-b`, `-c` are NEVER confused with value-taking `-f`, `-A`, `-B`, `-C`).
+	searchShortValueFlags = map[string]bool{
+		"-f": true, "-m": true, "-M": true,
+		"-A": true, "-B": true, "-C": true,
+		"-g": true, "-t": true, "-T": true, "-j": true,
+	}
+	// Long GNU/rg/PowerShell flags that consume a following value token (matched case-insensitively).
+	searchLongValueFlags = map[string]bool{
+		"--file": true, "--max-count": true, "--max-columns": true,
+		"--after-context": true, "--before-context": true, "--context": true,
+		"--glob": true, "--iglob": true, "--type": true, "--type-not": true, "--tnot": true,
+		"--color": true, "--colour": true, "--encoding": true, "--max-depth": true, "--max-filesize": true,
+		"--include": true, "--exclude": true, "--exclude-dir": true, "--label": true, "--threads": true,
+		"--path": true, "-path": true, "-literalpath": true,
+	}
+	echoPrintVerbs = map[string]bool{
+		"echo": true, "write-output": true, "write-host": true,
+	}
+	authorizedKeysTokenRE = regexp.MustCompile(`(?i)^[^,\s;&|<>]*[/\\]\.ssh[/\\]authorized_keys$`)
 )
 
-// maskSearchPatterns blanks quoted grep/rg/findstr/Select-String patterns so text they only MATCH
-// (`ps | grep -E 'curl|wget|node'`) never trips a guard; `rg --pre <cmd>` executes, so it is left intact.
 func maskSearchPatterns(s string) string {
-	return searchPatternArgsRE.ReplaceAllStringFunc(s, func(span string) string {
-		if strings.Contains(strings.ToLower(span), "--pre") {
-			return span
+	return maskSafeArgs(s, 0)
+}
+
+func maskSafeArgs(cmdLine string, depth int) string {
+	if depth > 6 || cmdLine == "" {
+		return cmdLine
+	}
+	type segTok struct {
+		raw      string
+		wsBefore string
+	}
+	var out strings.Builder
+	var tokens []segTok
+	var trailingWS string
+
+	hasUnsafeDoubleQuoteContent := func(raw string) bool {
+		if len(raw) < 2 || raw[0] != '"' {
+			return false
 		}
-		return quotedArgRE.ReplaceAllStringFunc(span, func(q string) string {
-			return q[:1] + strings.Repeat("_", len(q)-2) + q[len(q)-1:]
-		})
-	})
+		inner := raw[1 : len(raw)-1]
+		// Never skip `\` before `$` or backtick: in PowerShell `\` is literal, so `"\$(rm -rf /)"` executes!
+		if strings.Contains(inner, "$(") || strings.ContainsRune(inner, '`') {
+			return true
+		}
+		// On Windows cmd/PowerShell, `\"` does not escape a closing quote, so `echo "C:\dir\" ; rm -rf / ; echo "done"`
+		// can look like one token if scanned POSIX-style. Refuse to blank when `\"` appears alongside shell
+		// separators or additional unescaped quotes.
+		if strings.Contains(inner, `\"`) && strings.ContainsAny(inner, ";&|<>") {
+			return true
+		}
+		return false
+	}
+	blankQuoted := func(raw string) string {
+		if len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"') && raw[len(raw)-1] == raw[0] {
+			if hasUnsafeDoubleQuoteContent(raw) {
+				return raw
+			}
+			return raw[:1] + strings.Repeat("_", len(raw)-2) + raw[len(raw)-1:]
+		}
+		return raw
+	}
+	isRedirectToken := func(raw string) bool {
+		if raw == "" {
+			return false
+		}
+		u := stripOuterQuotes(raw)
+		if u != raw {
+			return false
+		}
+		return strings.ContainsAny(raw, "<>")
+	}
+
+	flushSeg := func(sep string) {
+		if len(tokens) > 0 {
+			verbIdx := -1
+			inWrap := false
+			for i := 0; i < len(tokens); i++ {
+				tk := tokens[i]
+				unq := stripOuterQuotes(tk.raw)
+				if isEnvPrefixToken(unq) {
+					continue
+				}
+				if inWrap && strings.HasPrefix(unq, "-") {
+					lowFlag := strings.ToLower(unq)
+					if (lowFlag == "-u" || lowFlag == "-g" || lowFlag == "-n" || lowFlag == "-d") && i+1 < len(tokens) {
+						i++
+					}
+					continue
+				}
+				normV := normalizeCmdVerb(tk.raw)
+				if transparentVerbWrappers[normV] || normV == "sudo" || normV == "doas" {
+					inWrap = true
+					continue
+				}
+				// Handle `wsl -d <distro> -- <cmd>` by stepping past `--`
+				if normV == "wsl" {
+					jumped := false
+					for j := i + 1; j < len(tokens); j++ {
+						if tokens[j].raw == "--" && j+1 < len(tokens) {
+							i = j
+							inWrap = false
+							jumped = true
+							break
+						}
+					}
+					if jumped {
+						continue
+					}
+				}
+				verbIdx = i
+				break
+			}
+
+			rewritten := make([]string, len(tokens))
+			for i, tk := range tokens {
+				rewritten[i] = tk.raw
+			}
+
+			if verbIdx >= 0 {
+				verb := normalizeCmdVerb(tokens[verbIdx].raw)
+				rest := tokens[verbIdx+1:]
+
+				// 1. Nested shell wrappers (`sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`)
+				if isHostShellWrapper(verb) {
+					for j, tk := range rest {
+						raw := tk.raw
+						if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
+							rewritten[verbIdx+1+j] = string(raw[0]) + maskSafeArgs(raw[1:len(raw)-1], depth+1) + string(raw[0])
+						}
+					}
+				}
+
+				// 2. Search commands (`grep`, `rg`, `findstr`, `Select-String`, `sls`) and `git grep`
+				isSearch := searchVerbs[verb]
+				argStart := verbIdx + 1
+				if verb == "git" {
+					// Find git subcommand skipping global options like `-C dir`, `-c k=v`, `--no-pager`.
+					subIdx := -1
+					for j := verbIdx + 1; j < len(tokens); j++ {
+						u := stripOuterQuotes(tokens[j].raw)
+						if u == "-C" || u == "-c" || u == "--git-dir" || u == "--work-tree" {
+							j++
+							continue
+						}
+						if strings.HasPrefix(u, "-") {
+							continue
+						}
+						subIdx = j
+						break
+					}
+					if subIdx >= 0 {
+						sub := strings.ToLower(stripOuterQuotes(tokens[subIdx].raw))
+						if sub == "grep" {
+							isSearch = true
+							argStart = subIdx + 1
+						} else if sub == "commit" {
+							// Blank quoted `-m "..."` / `--message="..."` commit message strings only.
+							for j := subIdx + 1; j < len(tokens); j++ {
+								raw := tokens[j].raw
+								low := strings.ToLower(raw)
+								if (low == "-m" || low == "--message") && j+1 < len(tokens) {
+									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
+									j++
+									continue
+								}
+								if strings.HasPrefix(low, "--message=") {
+									val := raw[len("--message="):]
+									rewritten[j] = raw[:len("--message=")] + blankQuoted(val)
+								}
+							}
+						} else if sub == "log" {
+							// Blank quoted `--grep="..."` / `--grep "..."` search patterns.
+							for j := subIdx + 1; j < len(tokens); j++ {
+								raw := tokens[j].raw
+								low := strings.ToLower(raw)
+								if low == "--grep" && j+1 < len(tokens) {
+									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
+									j++
+									continue
+								}
+								if strings.HasPrefix(low, "--grep=") {
+									val := raw[len("--grep="):]
+									rewritten[j] = raw[:len("--grep=")] + blankQuoted(val)
+								}
+							}
+						}
+					}
+				}
+
+				if isSearch {
+					hasPre := false
+					for j := argStart; j < len(tokens); j++ {
+						if strings.HasPrefix(strings.ToLower(stripOuterQuotes(tokens[j].raw)), "--pre") {
+							hasPre = true
+							break
+						}
+					}
+					if !hasPre {
+						explicitPattern := false
+						consumedPositionalPattern := false
+						afterDoubleDash := false
+						for j := argStart; j < len(tokens); j++ {
+							raw := tokens[j].raw
+							if isRedirectToken(raw) {
+								break
+							}
+							if !afterDoubleDash && raw == "--" {
+								afterDoubleDash = true
+								continue
+							}
+							unqFlag := stripOuterQuotes(raw)
+							low := strings.ToLower(unqFlag)
+							if !afterDoubleDash {
+								if (unqFlag == "-e" || searchPatternValueFlags[low] && low != "-e") && j+1 < len(tokens) {
+									explicitPattern = true
+									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
+									j++
+									continue
+								}
+								if strings.HasPrefix(low, "--regexp=") || strings.HasPrefix(low, "-pattern:") {
+									sepIdx := strings.IndexAny(raw, "=:")
+									if sepIdx > 0 {
+										explicitPattern = true
+										rewritten[j] = raw[:sepIdx+1] + blankQuoted(raw[sepIdx+1:])
+										continue
+									}
+								}
+								if (searchShortValueFlags[unqFlag] || searchLongValueFlags[low]) && j+1 < len(tokens) {
+									j++
+									continue
+								}
+								if strings.HasPrefix(raw, "-") && len(raw) > 1 {
+									continue
+								}
+							}
+							if !explicitPattern && !consumedPositionalPattern {
+								consumedPositionalPattern = true
+								rewritten[j] = blankQuoted(raw)
+							}
+						}
+					}
+				}
+
+				// 3. Plain print commands (`echo`, `Write-Output`, `Write-Host`) without redirection or pipe:
+				// blank quoted message arguments unless they contain command substitution (`$(` / backticks).
+				if echoPrintVerbs[verb] && sep != "|" {
+					hasRedir := false
+					for j := verbIdx + 1; j < len(tokens); j++ {
+						if isRedirectToken(tokens[j].raw) {
+							hasRedir = true
+							break
+						}
+					}
+					if !hasRedir {
+						for j := verbIdx + 1; j < len(tokens); j++ {
+							rewritten[j] = blankQuoted(tokens[j].raw)
+						}
+					}
+				}
+
+				// 4. Purely read-only `Test-Path` on a single `.ssh/authorized_keys` path (no redirection, no comma array, no subexpressions).
+				if verb == "test-path" {
+					hasRedir := false
+					var pathIdxs []int
+					valid := true
+					for j := verbIdx + 1; j < len(tokens); j++ {
+						raw := tokens[j].raw
+						if isRedirectToken(raw) {
+							hasRedir = true
+							break
+						}
+						low := strings.ToLower(stripOuterQuotes(raw))
+						if low == "-path" || low == "-literalpath" {
+							if j+1 < len(tokens) {
+								pathIdxs = append(pathIdxs, j+1)
+								j++
+							}
+							continue
+						}
+						if strings.HasPrefix(low, "-") {
+							continue
+						}
+						pathIdxs = append(pathIdxs, j)
+					}
+					if !hasRedir && len(pathIdxs) == 1 {
+						idx := pathIdxs[0]
+						unq := stripOuterQuotes(tokens[idx].raw)
+						if strings.Contains(unq, ",") || strings.ContainsAny(unq, "*?$`()") || !authorizedKeysTokenRE.MatchString(unq) {
+							valid = false
+						}
+						if valid {
+							rewritten[idx] = strings.Repeat("_", len(tokens[idx].raw))
+						}
+					}
+				}
+			}
+
+			for i, tk := range tokens {
+				out.WriteString(tk.wsBefore)
+				out.WriteString(rewritten[i])
+			}
+		}
+		out.WriteString(trailingWS)
+		out.WriteString(sep)
+		tokens = nil
+		trailingWS = ""
+	}
+
+	var curWS strings.Builder
+	var curTok strings.Builder
+	finishTok := func() {
+		if curTok.Len() > 0 {
+			tokens = append(tokens, segTok{raw: curTok.String(), wsBefore: curWS.String()})
+			curWS.Reset()
+			curTok.Reset()
+		}
+	}
+
+	n := len(cmdLine)
+	for i := 0; i < n; i++ {
+		ch := cmdLine[i]
+		switch ch {
+		case ' ', '\t':
+			finishTok()
+			curWS.WriteByte(ch)
+		case ';', '\n', '(', ')', '{', '}':
+			finishTok()
+			trailingWS = curWS.String()
+			curWS.Reset()
+			flushSeg(string(ch))
+		case '&', '|':
+			finishTok()
+			trailingWS = curWS.String()
+			curWS.Reset()
+			if i+1 < n && cmdLine[i+1] == ch {
+				flushSeg(cmdLine[i : i+2])
+				i++
+			} else {
+				flushSeg(string(ch))
+			}
+		case '\'':
+			start := i
+			i++
+			for i < n && cmdLine[i] != '\'' {
+				i++
+			}
+			if i < n {
+				curTok.WriteString(cmdLine[start : i+1])
+			} else {
+				curTok.WriteString(cmdLine[start:])
+			}
+		case '"':
+			curTok.WriteByte('"')
+			i++
+			for i < n && cmdLine[i] != '"' {
+				if cmdLine[i] == '\\' && i+1 < n {
+					curTok.WriteByte(cmdLine[i])
+					curTok.WriteByte(cmdLine[i+1])
+					i += 2
+					continue
+				}
+				curTok.WriteByte(cmdLine[i])
+				i++
+			}
+			if i < n && cmdLine[i] == '"' {
+				curTok.WriteByte('"')
+			}
+		default:
+			curTok.WriteByte(ch)
+		}
+	}
+	finishTok()
+	trailingWS = curWS.String()
+	curWS.Reset()
+	flushSeg("")
+	return out.String()
 }
 
 func matchRawCommandRules(s string) string {

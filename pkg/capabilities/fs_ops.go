@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/aliothmoon/mcplex/internal/textenc"
+	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 )
 
@@ -230,6 +231,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 				if cpErr := copyFile(absFrom, absTo); cpErr != nil {
 					return nil, cpErr
 				}
+				InvalidateOutlineCache(absTo)
 				if b.Events.Active() {
 					var afterDst []byte
 					if info.Size() <= 256*1024 {
@@ -253,7 +255,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			var pairs []copyPair
 			var dstPaths []string
 			visitedDirs := map[string]bool{}
-			if realRoot, rErr := filepath.EvalSymlinks(absFrom); rErr == nil {
+			if realRoot, rErr := policy.EvalRealPath(absFrom); rErr == nil {
 				visitedDirs[normalizeLockKey(realRoot)] = true
 			} else {
 				visitedDirs[normalizeLockKey(absFrom)] = true
@@ -277,13 +279,24 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 							rel = filepath.Join(relBase, relSub)
 						}
 					}
-					if d.Type()&os.ModeSymlink != 0 {
+					isLink := d.Type()&os.ModeSymlink != 0
+					var linkDest string
+					if !isLink && d.Type()&os.ModeIrregular != 0 {
+						if target, rlErr := os.Readlink(p); rlErr == nil && target != "" {
+							isLink = true
+							linkDest = target
+						}
+					}
+					if isLink {
 						if _, lErr := os.Lstat(p); lErr != nil {
 							return lErr
 						}
-						linkDest, rlErr := os.Readlink(p)
-						if rlErr != nil {
-							return rlErr
+						if linkDest == "" {
+							var rlErr error
+							linkDest, rlErr = os.Readlink(p)
+							if rlErr != nil {
+								return rlErr
+							}
 						}
 						resolvedLink := linkDest
 						if !filepath.IsAbs(resolvedLink) {
@@ -292,7 +305,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 						if _, pErr := b.Policy.ResolveAndCheckRead(filepath.Dir(p), resolvedLink); pErr != nil {
 							return pErr
 						}
-						evalTarget, evalErr := filepath.EvalSymlinks(p)
+						evalTarget, evalErr := policy.EvalRealPath(p)
 						if evalErr != nil {
 							return evalErr
 						}
@@ -306,13 +319,13 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 						if tInfo.IsDir() {
 							dirKey := normalizeLockKey(evalTarget)
 							if visitedDirs[dirKey] {
-								return sandbox.NewHostError(sandbox.KindBadArgs, nil, "symlink cycle detected copying %s", p)
+								return sandbox.NewHostError(sandbox.KindBadArgs, nil, "symlink/junction cycle detected copying %s", p)
 							}
 							visitedDirs[dirKey] = true
 							defer delete(visitedDirs, dirKey)
 							return collectDir(evalTarget, rel)
 						}
-						dst, wErr := b.Policy.ResolveAndCheckWrite(env.Cwd, filepath.Join(to, rel))
+						dst, wErr := b.Policy.ResolveAndCheckWrite(env.Cwd, filepath.Join(absTo, rel))
 						if wErr != nil {
 							return wErr
 						}
@@ -326,7 +339,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 					if d.IsDir() {
 						return nil
 					}
-					dst, wErr := b.Policy.ResolveAndCheckWrite(env.Cwd, filepath.Join(to, rel))
+					dst, wErr := b.Policy.ResolveAndCheckWrite(env.Cwd, filepath.Join(absTo, rel))
 					if wErr != nil {
 						return wErr
 					}
@@ -356,6 +369,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 					return nil, err
 				}
 			}
+			InvalidateOutlineCache(dstPaths...)
 			return nil, nil
 		},
 	}
@@ -376,22 +390,10 @@ func isSameOrDescendantDir(src, dst string) bool {
 }
 
 func evalDeepestExisting(absPath string) string {
-	cur := filepath.Clean(absPath)
-	var tail []string
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(absPath)
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+	if resolved, err := policy.EvalSymlinksExisting(absPath); err == nil {
+		return resolved
 	}
+	return filepath.Clean(absPath)
 }
 
 func copyFile(src, dst string) error {

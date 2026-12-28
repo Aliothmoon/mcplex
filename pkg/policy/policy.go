@@ -1508,12 +1508,30 @@ func resolveWithSymlinks(baseDir, p string) (absPath string, realPath string, er
 	return absPath, realPath, nil
 }
 
-// evalSymlinksExisting walks up to the deepest existing ancestor, resolves symlinks, and re-joins the non-existent tail.
+// EvalRealPath resolves symlinks and Windows NTFS directory junctions for an existing path.
+func EvalRealPath(p string) (string, error) {
+	return evalRealPath(p)
+}
+
+// EvalSymlinksExisting walks up to the deepest existing ancestor, resolves symlinks and
+// Windows NTFS junctions, and re-joins any non-existent trailing path segments.
+func EvalSymlinksExisting(absPath string) (string, error) {
+	return evalSymlinksExisting(absPath)
+}
+
+// evalSymlinksExisting walks up to the deepest existing ancestor, resolves symlinks and junctions, and re-joins the non-existent tail.
 func evalSymlinksExisting(absPath string) (string, error) {
+	return evalSymlinksExistingDepth(absPath, 0)
+}
+
+func evalSymlinksExistingDepth(absPath string, depth int) (string, error) {
+	if depth > 16 {
+		return absPath, errors.New("too many levels of symbolic links or junctions")
+	}
 	cur := absPath
 	var tail []string
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		resolved, err := evalRealPathDepth(cur, depth)
 		if err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -114,5 +115,68 @@ func TestFileURIToPath(t *testing.T) {
 		if got := FileURIToPath("file:///tmp/my%20app"); got != "/tmp/my app" {
 			t.Fatalf("unexpected Unix FileURIToPath: %q", got)
 		}
+	}
+}
+
+func TestResolvePathAndDirHonorExplicitAliasOverWorkspaceFallback(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "alpha")
+	dirB := filepath.Join(base, "beta")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wA, _ := FromPath(dirA, "alpha", AccessReadWrite, "test")
+	wB, _ := FromPath(dirB, "beta", AccessReadWrite, "test")
+	set := NewSet(wA, wB)
+
+	resolved, baseDir, matched, err := set.ResolvePath(dirA, "@alpha/src/file.go", "beta")
+	if err != nil {
+		t.Fatalf("ResolvePath failed: %v", err)
+	}
+	if matched.Name != "alpha" || baseDir != dirA || resolved != filepath.Join(dirA, "src", "file.go") {
+		t.Fatalf("expected @alpha prefix to take precedence over workspace fallback, got resolved=%q base=%q ws=%+v", resolved, baseDir, matched)
+	}
+
+	resolvedDir, matchedDir, err := set.ResolveDir(dirA, "@alpha/src", "beta")
+	if err != nil {
+		t.Fatalf("ResolveDir failed: %v", err)
+	}
+	if matchedDir.Name != "alpha" || resolvedDir != filepath.Join(dirA, "src") {
+		t.Fatalf("expected ResolveDir @alpha prefix to take precedence, got dir=%q ws=%+v", resolvedDir, matchedDir)
+	}
+}
+
+func TestWorkspaceEvalSymlinksBestEffortResolvesWindowsJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("NTFS junctions are Windows-specific")
+	}
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real_repo")
+	juncDir := filepath.Join(base, "junc_repo")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", juncDir, realDir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mklink /J failed: %v\n%s", err, string(out))
+	}
+
+	wsReal, err := FromPath(realDir, "real", AccessReadWrite, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsJunc, err := FromPath(juncDir, "junc", AccessReadWrite, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if CanonicalPathKey(wsJunc.RealPath) != CanonicalPathKey(wsReal.RealPath) {
+		t.Fatalf("expected junction RealPath %q to match real dir %q", wsJunc.RealPath, wsReal.RealPath)
+	}
+	// NewSet must deduplicate a junction pointing at the same real workspace.
+	set := NewSet(wsReal, wsJunc)
+	if set.Len() != 1 {
+		t.Fatalf("expected NewSet to deduplicate junction to same real root, got %d workspaces: %+v", set.Len(), set.Workspaces)
 	}
 }

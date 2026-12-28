@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/aliothmoon/mcplex/pkg/policy"
 )
 
 // AccessMode controls whether a mounted workspace allows write operations.
@@ -502,6 +504,9 @@ func (s *WorkspaceSet) ResolvePath(primaryCwd, rawPath, workspaceName string) (s
 		if filepath.IsAbs(p) {
 			return p, ws.Path, ws, nil
 		}
+		if expanded, aliasWS, ok := s.ExpandAliasPath(ws.Path, p); ok {
+			return expanded, aliasWS.Path, aliasWS, nil
+		}
 		return filepath.Join(ws.Path, filepath.FromSlash(p)), ws.Path, ws, nil
 	}
 
@@ -526,6 +531,9 @@ func (s *WorkspaceSet) ResolveDir(primaryCwd, rawDir, workspaceName string) (str
 		if d := strings.TrimSpace(rawDir); d != "" && d != "." {
 			if filepath.IsAbs(d) {
 				return d, ws, nil
+			}
+			if expanded, aliasWS, ok := s.ExpandAliasPath(ws.Path, d); ok {
+				return expanded, aliasWS, nil
 			}
 			return filepath.Join(ws.Path, filepath.FromSlash(d)), ws, nil
 		}
@@ -700,7 +708,7 @@ func FileURIToPath(rawURI string) string {
 }
 
 func evalSymlinksBestEffort(abs string) string {
-	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+	if realPath, err := policy.EvalSymlinksExisting(abs); err == nil {
 		return filepath.Clean(realPath)
 	}
 	return abs

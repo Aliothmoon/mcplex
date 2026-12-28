@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 )
 
@@ -169,12 +170,26 @@ func writeFileWithMode(absPath string, data []byte, explicitMode os.FileMode) er
 	return writeFileAtomic(absPath, data, explicitMode, false, true)
 }
 
-// writeFileForRollback restores a transaction snapshot atomically without EVER writing through symlinks
-// (if absPath was replaced with a symlink, the symlink is removed first before recreating the regular file)
+// isSymlinkOrJunction reports whether path/mode represents a symlink or Windows NTFS junction.
+// Under Go 1.23+, NTFS directory junctions report os.ModeIrregular instead of os.ModeSymlink.
+func isSymlinkOrJunction(p string, mode os.FileMode) bool {
+	if mode&os.ModeSymlink != 0 {
+		return true
+	}
+	if mode&os.ModeIrregular != 0 {
+		if target, err := os.Readlink(p); err == nil && target != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// writeFileForRollback restores a transaction snapshot atomically without EVER writing through symlinks or junctions
+// (if absPath was replaced with a symlink or junction, it is removed first before recreating the regular file)
 // and clears read-only attributes on Windows before restoring.
 func writeFileForRollback(absPath string, data []byte, explicitMode os.FileMode) error {
 	if fi, err := os.Lstat(absPath); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if isSymlinkOrJunction(absPath, fi.Mode()) {
 			if rmErr := os.Remove(absPath); rmErr != nil {
 				return rmErr
 			}
@@ -198,14 +213,18 @@ func writeFileAtomic(absPath string, data []byte, explicitMode os.FileMode, allo
 			return &os.PathError{Op: "open", Path: absPath, Err: fmt.Errorf("is a directory")}
 		}
 		targetPerm := info.Mode().Perm()
-		if info.Mode()&os.ModeSymlink != 0 {
+		isLink := isSymlinkOrJunction(absPath, info.Mode())
+		if isLink {
 			if !followSymlink {
 				if rmErr := os.Remove(absPath); rmErr != nil {
 					return rmErr
 				}
-			} else if resolved, rErr := filepath.EvalSymlinks(absPath); rErr == nil {
+			} else if resolved, rErr := policy.EvalRealPath(absPath); rErr == nil {
 				writeTarget = resolved
 				if tInfo, sErr := os.Stat(resolved); sErr == nil {
+					if tInfo.IsDir() {
+						return &os.PathError{Op: "open", Path: absPath, Err: fmt.Errorf("is a directory")}
+					}
 					targetPerm = tInfo.Mode().Perm()
 					if mode == 0 {
 						mode = targetPerm
@@ -221,7 +240,7 @@ func writeFileAtomic(absPath string, data []byte, explicitMode os.FileMode, allo
 				return &os.PathError{Op: "open", Path: writeTarget, Err: os.ErrPermission}
 			}
 		}
-		if runtime.GOOS != "windows" && !allowOverwriteReadOnly && info.Mode()&os.ModeSymlink != 0 && targetPerm&0o222 == 0 {
+		if runtime.GOOS != "windows" && !allowOverwriteReadOnly && isLink && targetPerm&0o222 == 0 {
 			return &os.PathError{Op: "open", Path: writeTarget, Err: os.ErrPermission}
 		}
 	}
