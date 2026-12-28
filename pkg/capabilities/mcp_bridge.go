@@ -1674,7 +1674,7 @@ func builtinDescriptors() []ToolDescriptor {
 	return []ToolDescriptor{
 		{Ref: "fs.read", Provider: "fs", Name: "read", Description: "Read UTF-8 text file or exact [startLine, endLine] range into sandbox memory"},
 		{Ref: "fs.write", Provider: "fs", Name: "write", Description: "Create or overwrite a workspace file preserving file permissions"},
-		{Ref: "fs.list", Provider: "fs", Name: "list", Description: "List directory entries with name, isDir, and byte size"},
+		{Ref: "fs.list", Provider: "fs", Name: "list", Description: "List directory entries as string[] by default (dirs end with '/'); pass { detail: true } for { name, isDir, size }"},
 		{Ref: "fs.tree", Provider: "fs", Name: "tree", Description: "Build a compact workspace directory tree up to depth 5 (returns string[])"},
 		{Ref: "fs.hash", Provider: "fs", Name: "hash", Description: "Stream a file of any size through sha256/sha512/sha1/md5 without loading it into JS memory"},
 		{Ref: "search.rg", Provider: "search", Name: "rg", Description: "Fast ripgrep regex/literal search returning structured { file, line, column, text } hits"},

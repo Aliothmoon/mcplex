@@ -277,7 +277,21 @@ func (env *ExecutionEnv) wrapSync(capability string, fn SyncHostFunc) func(goja.
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
 		if seq > env.maxOps {
-			panic(env.newJSHostError(KindError, capability, opBudgetMessage(capability, env.maxOps), line, nil))
+			msg := opBudgetMessage(capability, env.maxOps, env.getTraces())
+			if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
+				env.waveSeq++
+			}
+			env.recordTrace(OpTrace{
+				Seq:        seq,
+				Wave:       env.waveSeq,
+				Capability: capability,
+				StartMs:    time.Since(env.startedAt).Milliseconds(),
+				DurationMs: 0,
+				Status:     "error",
+				Kind:       KindError,
+				Error:      msg,
+			})
+			panic(env.newJSHostError(KindError, capability, msg, line, nil))
 		}
 		exported, argErr := safeExportArgs(env.VM, call.Arguments)
 		if argErr != nil {
@@ -313,8 +327,22 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
 		if seq > env.maxOps {
+			msg := opBudgetMessage(capability, env.maxOps, env.getTraces())
+			if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
+				env.waveSeq++
+			}
+			env.recordTrace(OpTrace{
+				Seq:        seq,
+				Wave:       env.waveSeq,
+				Capability: capability,
+				StartMs:    time.Since(env.startedAt).Milliseconds(),
+				DurationMs: 0,
+				Status:     "error",
+				Kind:       KindError,
+				Error:      msg,
+			})
 			promise, _, reject := env.VM.NewPromise()
-			errVal := env.newJSHostError(KindError, capability, opBudgetMessage(capability, env.maxOps), line, nil)
+			errVal := env.newJSHostError(KindError, capability, msg, line, nil)
 			if rErr := reject(errVal); rErr != nil {
 				env.setAsyncErr(rErr)
 			} else if _, dErr := env.deliverFn(goja.Undefined()); dErr != nil {
@@ -364,6 +392,9 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 			}()
 			dur := time.Since(start).Milliseconds()
 			env.trackInFlightDone(seq)
+			if env.Ctx.Err() == nil && !env.hasInFlightCapability(capability) {
+				env.deadlineCtx.clearClippedNote(capability)
+			}
 			var jsErr func() goja.Value
 			if err != nil {
 				var tr OpTrace
@@ -431,6 +462,17 @@ func (env *ExecutionEnv) trackInFlightDone(seq int) {
 	env.inFlightMu.Lock()
 	defer env.inFlightMu.Unlock()
 	delete(env.inFlight, seq)
+}
+
+func (env *ExecutionEnv) hasInFlightCapability(capability string) bool {
+	env.inFlightMu.Lock()
+	defer env.inFlightMu.Unlock()
+	for _, entry := range env.inFlight {
+		if entry.capability == capability {
+			return true
+		}
+	}
+	return false
 }
 
 func (env *ExecutionEnv) snapshotInFlight() []string {
@@ -1076,9 +1118,44 @@ func (env *ExecutionEnv) newJSHostError(kind, capability, msg string, line int, 
 	return env.VM.ToValue(kind + ": " + capability + ": " + msg)
 }
 
-func opBudgetMessage(capability string, maxOps int) string {
-	base := fmt.Sprintf("op budget exceeded (%d host calls); batch work (e.g. ast.outlines, sh.checks) or split the program", maxOps)
-	switch capability {
+func opBudgetMessage(capability string, maxOps int, traces []OpTrace) string {
+	counts := map[string]int{}
+	for _, tr := range traces {
+		if tr.Capability == "" || strings.HasPrefix(tr.Error, "op budget exceeded") {
+			continue
+		}
+		counts[tr.Capability]++
+	}
+	type opCount struct {
+		cap   string
+		count int
+	}
+	ranked := make([]opCount, 0, len(counts))
+	for c, n := range counts {
+		ranked = append(ranked, opCount{cap: c, count: n})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].count != ranked[j].count {
+			return ranked[i].count > ranked[j].count
+		}
+		return ranked[i].cap < ranked[j].cap
+	})
+
+	hintCap := capability
+	var topSummary []string
+	if len(ranked) > 0 {
+		hintCap = ranked[0].cap
+		for i := 0; i < len(ranked) && i < 3; i++ {
+			topSummary = append(topSummary, fmt.Sprintf("%s×%d", ranked[i].cap, ranked[i].count))
+		}
+	}
+
+	base := fmt.Sprintf("op budget exceeded (%d host calls", maxOps)
+	if len(topSummary) > 0 {
+		base += "; top ops: " + strings.Join(topSummary, ", ")
+	}
+	base += "); batch work (e.g. ast.outlines, sh.checks) or split the program"
+	switch hintCap {
 	case "fs.rm":
 		return base + "; for recursive directory deletion, use built-in run_command instead of looping fs.rm"
 	case "fs.stat":
@@ -1174,7 +1251,7 @@ var (
 					const id = info.id;
 					return {
 						id,
-						edit: (pathOrSpec, hunks) => rawTx._edit(id, pathOrSpec, hunks),
+						edit: (pathOrSpec, hunks, opts) => opts !== undefined ? rawTx._edit(id, pathOrSpec, hunks, opts) : rawTx._edit(id, pathOrSpec, hunks),
 						replace: (path, target, replacement, opts) => rawTx._edit(id, path, Object.assign({}, opts || {}, { target, replacement })),
 						replaceSymbol: (path, symbol, replacement, opts) => opts !== undefined ? rawTx._replaceSymbol(id, path, symbol, replacement, opts) : rawTx._replaceSymbol(id, path, symbol, replacement),
 						insertSymbol: (path, symbol, position, replacement, opts) => rawTx._edit(id, path, Object.assign({}, opts || {}, { symbol, insert: position, replacement })),
@@ -1208,6 +1285,7 @@ var (
 
 		globalThis.__ptcLastMissingMethod = null;
 		globalThis.__ptcLastReceiverType = null;
+		globalThis.__ptcLastThenReceiver = null;
 
 		function __ptcDescribeReceiver(v) {
 			if (v === null) return { kind: "null", label: "null" };
@@ -1266,17 +1344,28 @@ var (
 			return { kind: t, label: t };
 		}
 
+		let __ptcInProtoTap = false;
 		const __ptcProtoTap = new Proxy(Object.prototype, {
 			getPrototypeOf() { return Object.prototype; },
 			has(target, prop) { return Reflect.has(target, prop); },
 			get(target, prop, receiver) {
-				if (typeof prop !== "string" || prop === "then" || prop === "toJSON" || prop in target) {
+				if (__ptcInProtoTap || typeof prop !== "string" || prop === "toJSON" || prop in target) {
 					return Reflect.get(target, prop, receiver);
 				}
+				__ptcInProtoTap = true;
 				try {
 					const info = __ptcDescribeReceiver(receiver);
-					globalThis.__ptcLastReceiverType = { prop, kind: info.kind, label: info.label };
-				} catch (_) {}
+					if (prop === "then") {
+						globalThis.__ptcLastThenReceiver = { kind: info.kind, label: info.label };
+					} else {
+						globalThis.__ptcLastReceiverType = { prop, kind: info.kind, label: info.label };
+					}
+				} catch (_) {} finally {
+					__ptcInProtoTap = false;
+				}
+				if (prop === "then") {
+					return Reflect.get(target, prop, receiver);
+				}
 				return undefined;
 			}
 		});
@@ -1293,7 +1382,7 @@ var (
 		}
 		globalThis.__ptcHostObjProto = Object.create(__ptcProtoTap);
 
-		for (const ns of ["fs", "search", "ast", "edit", "tx", "git", "sh", "state", "tools"]) {
+		for (const ns of ["fs", "search", "ast", "edit", "tx", "git", "sh", "state", "tools", "os", "workspaces"]) {
 			const base = globalThis[ns];
 			if (typeof base !== "object" || base === null) continue;
 			const aliases = aliasMap[ns] || {};
@@ -1537,7 +1626,10 @@ func summarizeTarget(args []any) string {
 	return ""
 }
 
-var noMemberRegex = regexp.MustCompile(`Object has no member '([A-Za-z_$][\w$]*)'`)
+var (
+	noMemberRegex           = regexp.MustCompile(`Object has no member '([A-Za-z_$][\w$]*)'`)
+	gojaCannotReadPropRegex = regexp.MustCompile(`TypeError:\s+Cannot read property '([^']+)' of undefined(?:\s+or null)?`)
+)
 
 var (
 	stringOnlyMethods = map[string]bool{
@@ -1552,11 +1644,27 @@ var (
 	}
 )
 
+func readJSStringMap(vm *goja.Runtime, name string) map[string]any {
+	if vm == nil {
+		return nil
+	}
+	var exported any
+	_ = tryJS(vm, func() {
+		val := vm.Get(name)
+		if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+			exported, _ = safeExportValue(vm, val)
+		}
+	})
+	m, _ := exported.(map[string]any)
+	return m
+}
+
 // enrichTypeHint reports the exact runtime type (and keys/preview) of the receiver when a non-existent
 // method is invoked (e.g. calling `.map()` on a `string` from `git.log()`, `.endsWith()` on an `{isDir, name, size}`
-// object from `fs.list({ detail: true })`, `.split()` on an `Array`, or `.filter()` on an un-awaited `Promise`).
+// object from `fs.list({ detail: true })`, `.split()` on an `Array`, `.filter()` on an un-awaited `Promise`,
+// `.then()` on a sync `boolean` from `fs.exists()`, or `.stdout.trim()` on `sh.exec()`).
 func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileResult) string {
-	if !strings.Contains(formattedMsg, "TypeError:") || strings.Contains(formattedMsg, "UnknownMethodError:") || strings.Contains(formattedMsg, "Cannot read property ") {
+	if !strings.Contains(formattedMsg, "TypeError:") || strings.Contains(formattedMsg, "UnknownMethodError:") {
 		return formattedMsg
 	}
 	if strings.Contains(formattedMsg, "TypeError: object is not iterable") && !strings.Contains(formattedMsg, "Object.values") {
@@ -1568,26 +1676,43 @@ func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileR
 		)
 	}
 
-	if vm != nil {
-		var exported any
-		_ = tryJS(vm, func() {
-			val := vm.Get("__ptcLastReceiverType")
-			if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-				exported, _ = safeExportValue(vm, val)
+	if m := gojaCannotReadPropRegex.FindStringSubmatchIndex(formattedMsg); m != nil {
+		if rec := readJSStringMap(vm, "__ptcLastReceiverType"); rec != nil {
+			childProp := formattedMsg[m[2]:m[3]]
+			parentProp, _ := rec["prop"].(string)
+			label, _ := rec["label"].(string)
+			if parentProp != "" && label != "" && matchesChainedUndefinedAccess(formattedMsg, parentProp, childProp, cr) {
+				hint := fmt.Sprintf(" ('%s' is undefined on %s; check the API's return shape)", parentProp, label)
+				return formattedMsg[:m[1]] + hint + formattedMsg[m[1]:]
 			}
-		})
-		if m, ok := exported.(map[string]any); ok {
-			prop, _ := m["prop"].(string)
-			kind, _ := m["kind"].(string)
-			label, _ := m["label"].(string)
-			if prop != "" && label != "" && matchesReceiverErrorForProp(formattedMsg, prop, cr) {
-				detail := formatReceiverTypeDetail(prop, kind, label)
-				header := fmt.Sprintf("TypeError: Object has no member '%s' (%s)", prop, detail)
+		}
+		return formattedMsg
+	}
+
+	if strings.Contains(formattedMsg, "TypeError: Value is not an object: undefined") && sourceLineHasThenCall(formattedMsg, cr) {
+		if rec := readJSStringMap(vm, "__ptcLastThenReceiver"); rec != nil {
+			label, _ := rec["label"].(string)
+			if label != "" {
+				header := fmt.Sprintf("TypeError: Cannot call .then() on %s — not a Promise (note: fs.exists() and state.* are synchronous)", label)
 				if nl := strings.IndexByte(formattedMsg, '\n'); nl >= 0 {
 					return header + formattedMsg[nl:]
 				}
 				return header
 			}
+		}
+	}
+
+	if m := readJSStringMap(vm, "__ptcLastReceiverType"); m != nil {
+		prop, _ := m["prop"].(string)
+		kind, _ := m["kind"].(string)
+		label, _ := m["label"].(string)
+		if prop != "" && label != "" && matchesReceiverErrorForProp(formattedMsg, prop, cr) {
+			detail := formatReceiverTypeDetail(prop, kind, label)
+			header := fmt.Sprintf("TypeError: Object has no member '%s' (%s)", prop, detail)
+			if nl := strings.IndexByte(formattedMsg, '\n'); nl >= 0 {
+				return header + formattedMsg[nl:]
+			}
+			return header
 		}
 	}
 
@@ -1599,6 +1724,141 @@ func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileR
 	detail := formatReceiverTypeDetail(name, "plain_object", "plain object")
 	hint := " (" + detail + ")"
 	return formattedMsg[:m[1]] + hint + formattedMsg[m[1]:]
+}
+
+func isIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+func findPropAccessSpans(line, prop string, allowBareBracket bool) [][2]int {
+	if prop == "" {
+		return nil
+	}
+	var spans [][2]int
+	patterns := []struct {
+		pat        string
+		checkBound bool
+	}{
+		{"." + prop, true},
+		{`["` + prop + `"]`, false},
+		{`['` + prop + `']`, false},
+	}
+	if allowBareBracket {
+		patterns = append(patterns, struct {
+			pat        string
+			checkBound bool
+		}{"[" + prop + "]", false})
+	}
+	for _, p := range patterns {
+		off := 0
+		for {
+			idx := strings.Index(line[off:], p.pat)
+			if idx < 0 {
+				break
+			}
+			start := off + idx
+			end := start + len(p.pat)
+			if !p.checkBound || end == len(line) || !isIdentByte(line[end]) {
+				spans = append(spans, [2]int{start, end})
+			}
+			off = start + 1
+		}
+	}
+	return spans
+}
+
+func lineHasOrderedPropAccess(line, parentProp, childProp string) bool {
+	pSpans := findPropAccessSpans(line, parentProp, false)
+	if len(pSpans) == 0 {
+		return false
+	}
+	cSpans := findPropAccessSpans(line, childProp, true)
+	for _, ps := range pSpans {
+		for _, cs := range cSpans {
+			if ps[1] <= cs[0] && isDirectChainGap(line[ps[1]:cs[0]]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDirectChainGap(gap string) bool {
+	for i := 0; i < len(gap); i++ {
+		switch gap[i] {
+		case ' ', '\t', '\r', '\n', '?', '!', ')':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func matchesChainedUndefinedAccess(formattedMsg, parentProp, childProp string, cr *compiler.CompileResult) bool {
+	if cr == nil || len(cr.SourceLine) == 0 {
+		return false
+	}
+	loc := codeStackLineRegex.FindStringSubmatch(formattedMsg)
+	if len(loc) < 2 {
+		return false
+	}
+	lineNo, err := strconv.Atoi(loc[1])
+	if err != nil || lineNo < 1 || lineNo > len(cr.SourceLine) {
+		return false
+	}
+	srcLine := cr.SourceLine[lineNo-1]
+	if lineHasOrderedPropAccess(srcLine, parentProp, childProp) {
+		return true
+	}
+	trimmed := strings.TrimSpace(srcLine)
+	if lineNo >= 2 && (strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "?.") || strings.HasPrefix(trimmed, "[")) {
+		joined := cr.SourceLine[lineNo-2] + "\n" + srcLine
+		return lineHasOrderedPropAccess(joined, parentProp, childProp)
+	}
+	return false
+}
+
+func hasDotThenCall(line string) bool {
+	off := 0
+	for {
+		idx := strings.Index(line[off:], ".then")
+		if idx < 0 {
+			return false
+		}
+		j := off + idx + len(".then")
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		if j < len(line) && line[j] == '(' {
+			return true
+		}
+		off += idx + 1
+	}
+}
+
+func sourceLineHasThenCall(formattedMsg string, cr *compiler.CompileResult) bool {
+	if cr == nil || len(cr.SourceLine) == 0 {
+		return false
+	}
+	loc := codeStackLineRegex.FindStringSubmatch(formattedMsg)
+	if len(loc) < 2 {
+		return false
+	}
+	lineNo, err := strconv.Atoi(loc[1])
+	if err != nil || lineNo < 1 || lineNo > len(cr.SourceLine) {
+		return false
+	}
+	if hasDotThenCall(cr.SourceLine[lineNo-1]) {
+		return true
+	}
+	if lineNo < len(cr.SourceLine) {
+		nextTrim := strings.TrimSpace(cr.SourceLine[lineNo])
+		if strings.HasPrefix(nextTrim, ".then") && hasDotThenCall(nextTrim) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesReceiverErrorForProp(formattedMsg, prop string, cr *compiler.CompileResult) bool {

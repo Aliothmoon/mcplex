@@ -43,7 +43,7 @@ var docTopics = []DocTopic{
 		Title:   "fs — Files, Binary Slices & Streaming Hash",
 		Summary: "read, cat, write, exists [sync], bytes, hash, stat, list, tree, mkdir, rm, rename, cp",
 		Aliases: []string{"file", "files", "read", "write", "hash", "tree"},
-		Body: `- ` + "`await fs.read(path, { startLine?, endLine?, limit?, tail?, lineNumbers? }) -> string`" + ` (up to 2 MB; ` + "`tail: N`" + ` reads last N lines of any file size; ` + "`.gz`" + ` text files auto-decompressed)
+		Body: `- ` + "`await fs.read(path, { startLine?, endLine?, limit?, tail?, lineNumbers?, maxBytes?, encoding? }) -> string`" + ` (2 MB default, ` + "`maxBytes`" + ` up to 16 MB; ` + "`tail: N`" + ` reads last N lines of any file size; ` + "`.gz`" + ` text files auto-decompressed)
 - ` + "`await fs.cat(paths, opts?) -> { [path]: string | null }`" + ` (parallel multi-read; failed paths return ` + "`null`" + ` + warning)
 - ` + "`await fs.write(path, content, { eol?: \"lf\" | \"crlf\" })`" + ` (preserves existing EOL style by default; new ` + "`.bat`/`.cmd`" + ` -> CRLF)
 - ` + "`fs.exists(path) -> boolean`" + ` (**sync**, no ` + "`await`" + ` needed)
@@ -64,7 +64,7 @@ Example:
   - Default: ` + "`Array<{ file, line, column, text, match, before?, after? }>`" + `
   - ` + "`{ filesOnly: true }`" + ` -> ` + "`string[]`" + `; ` + "`{ count: true }`" + ` -> ` + "`{ [file]: n }`" + `
   - In JS strings escape regex backslashes as ` + "`\\\\`" + ` (e.g. ` + "`\"foo\\\\(\"`" + `) or pass ` + "`{ literal: true }`" + `.
-- ` + "`await search.glob(pattern, { path?, maxResults? }) -> string[]`" + ` (use ` + "`*`" + `, ` + "`**`" + `, and ` + "`{a,b}`" + ` — not regex ` + "`|`" + `)
+- ` + "`await search.glob(pattern, { path?, maxResults?, detail? }) -> string[]`" + ` (` + "`{ detail: true }`" + ` -> ` + "`Array<{ path, size, mtimeMs }>`" + `; use ` + "`*`" + `, ` + "`**`" + `, and ` + "`{a,b}`" + ` — not regex ` + "`|`" + `)
 
 Example:
 ` + "```ts\nconst hits = await search.rg(\"VerifyToken\", { glob: \"*.go\", contextLines: 2 });\nprint(hits.map(h => `${h.file}:${h.line}: ${h.text}`).join(\"\\n\"));\n```",
@@ -74,7 +74,7 @@ Example:
 		Title:   "ast — Symbol Outlines & Targeted Symbol Reads",
 		Summary: "ast.outline, ast.outlines, ast.read(\"Type::method\"), ast.enclosingSymbol, ast.search",
 		Aliases: []string{"outline", "symbol", "symbols", "parser"},
-		Body: `- ` + "`await ast.outline(path)`" + ` / ` + "`await ast.outlines(paths)`" + ` -> ` + "`{ file, totalLines, symbols: [{ kind, name, signature?, startLine, endLine }] }`" + `
+		Body: `- ` + "`await ast.outline(path)`" + ` -> ` + "`FileOutline`" + ` (` + "`{ file, totalLines, symbols: [{ kind, name, signature?, startLine, endLine }] }`" + `); ` + "`await ast.outlines(paths)`" + ` -> ` + "`Array<FileOutline>`" + ` (up to 50 files)
   - Exact ` + "`go/parser`" + ` AST for Go + Tree-sitter AST (including ` + "`Type::method`" + ` / ` + "`Type.method`" + ` members) for C/C++, Rust, Python, TS/TSX/JS, Java, Kotlin, C#, plus Markdown.
 - ` + "`await ast.read(path, \"Type::method\", { lineNumbers? })`" + ` -> ` + "`{ kind, name, startLine, endLine, text }`" + ` (also accepts ` + "`Type.method`" + ` or bare ` + "`name`" + `)
 - ` + "`await ast.enclosingSymbol(path, line)`" + ` -> ` + "`{ kind, name, startLine, endLine } | null`" + `
@@ -131,7 +131,7 @@ Example:
   - ` + "`sh.shell`" + ` reports the active default shell dialect; default timeout is 15s with process-tree / Job Object kill.
   - ` + "`compact: true`" + ` keeps only summary/failure lines — omit it when you need full stdout.
 - ` + "`await sh.run(file, args?, { cwd?, env?, stdin?, timeoutMs? }) -> { ok, exitCode, timedOut, stdout, stderr, durationMs }`" + ` (direct argv execution, zero shell quoting issues).
-- ` + "`await sh.checks(commands, { cwd?, concurrency?, timeoutSec?, compact? })`" + ` -> ` + "`{ ok, summary, results: [{ name, command, cwd?, ok, exitCode, timedOut, durationMs, output }], failures? }`" + ` (` + "`commands`" + ` accepts strings or ` + "`{ cmd, cwd?, name?, timeoutMs? }`" + `; same shape for ` + "`t.verify`" + `).`,
+- ` + "`await sh.checks(commands, { cwd?, concurrency?, timeoutSec?, compact? })`" + ` -> ` + "`{ ok, summary, results: [{ name, command, cwd?, ok, exitCode, timedOut, durationMs, output }], failures? }`" + ` (max 12 commands per call; ` + "`compact`" + ` defaults to ` + "`true`" + ` — pass ` + "`compact: false`" + ` for full output; ` + "`commands`" + ` accepts strings or ` + "`{ cmd, cwd?, name?, timeoutMs? }`" + `; same shape for ` + "`t.verify`" + `).`,
 	},
 	{
 		ID:      "git",
@@ -220,7 +220,7 @@ Example (start dev server and wait for ready):
 - ` + "`workspaces.primary`" + ` — primary workspace alias name (matches ` + "`process.cwd()`" + `)
 - ` + "`workspaces.paths`" + ` — map of ` + "`{ [alias]: absPath }`" + `
 - ` + "`workspaces.list()`" + ` — ` + "`Array<{ name, path, mode: \"rw\" | \"ro\", primary: boolean }>`" + `
-- ` + "`workspaces.get(name)`" + ` — single workspace descriptor or ` + "`undefined`" + `
+- ` + "`workspaces.get(name)`" + ` — single workspace descriptor or ` + "`null`" + `
 - ` + "`workspaces.path(name, ...rel)`" + ` — join workspace root with relative segments
 
 ### Cross-Workspace Options & Syntax
