@@ -203,7 +203,7 @@ func (c *outlineLRUCache) getOrParse(workspaceCwd, absPath string) (FileOutline,
 }
 
 // InvalidateOutlineCache drops any cached AST outlines for the listed paths.
-// Called automatically by file-mutating capabilities (`fs.write`, `edit.apply`, `tx.*`, `fs.rm`, `fs.rename`).
+// Called automatically by file-mutating capabilities (`fs.write`, `edit.apply`, `tx.*`, `fs.rm`, `fs.rename`, `fs.cp`).
 func InvalidateOutlineCache(paths ...string) {
 	defaultOutlineCache.invalidate(paths...)
 }
@@ -352,7 +352,7 @@ func (b *ASTBinder) searchSymbols(ctx context.Context, env *sandbox.ExecutionEnv
 				}
 				return nil
 			}
-			if d.Type()&os.ModeSymlink != 0 {
+			if isSymlinkOrJunction(p, d.Type()) {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(name))
