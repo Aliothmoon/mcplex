@@ -1512,6 +1512,16 @@ func (b *ShellGitBinder) resolveGitRepoDirOnlyInEnv(env *sandbox.ExecutionEnv, a
 		return baseCwd, nil
 	}
 	if m, ok := args[0].(map[string]any); ok {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if !gitPassKeys[k] {
+				return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "unknown git option %q (only cwd, repo, repoPath, workspace, ws are accepted here; use git.query(...) for custom git flags)", k)
+			}
+		}
 		sub, ws := firstString(m, "cwd", "repo", "repoPath"), firstString(m, "workspace", "ws")
 		if sub == "" && ws == "" {
 			return baseCwd, nil
@@ -1529,13 +1539,24 @@ func (b *ShellGitBinder) resolveGitRepoDirOnlyInEnv(env *sandbox.ExecutionEnv, a
 			return "", stErr
 		}
 		if !fi.IsDir() {
-			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is not a directory", sub)
+			label := sub
+			if label == "" {
+				label = rawDir
+			}
+			if label == "" {
+				label = ws
+			}
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is not a directory", label)
 		}
 		return resolved, nil
 	}
 	if s, ok := args[0].(string); ok {
-		if strings.TrimSpace(s) == "" {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
 			return baseCwd, nil
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "git flags like %q are not accepted here; pass a repo directory or use git.query(...)", trimmed)
 		}
 		rawDir, dErr := resolveDirInEnv(env, s, nil)
 		if dErr != nil {
@@ -1565,14 +1586,19 @@ func isGitRepoDirCandidate(env *sandbox.ExecutionEnv, raw, resolved string) bool
 	if filepath.IsAbs(trimmed) {
 		return true
 	}
+	cleanRes := filepath.Clean(resolved)
 	if strings.HasPrefix(trimmed, "@") && env != nil && env.Workspaces != nil {
-		if _, _, ok := env.Workspaces.ExpandAliasPath(env.Cwd, trimmed); ok {
-			return true
+		if _, ws, ok := env.Workspaces.ExpandAliasPath(env.Cwd, trimmed); ok {
+			if filepath.Clean(ws.Path) == cleanRes || (ws.RealPath != "" && filepath.Clean(ws.RealPath) == cleanRes) {
+				return true
+			}
 		}
 	}
 	if env != nil && env.Workspaces != nil && env.Workspaces.IsMulti() {
-		if ws, ok := env.Workspaces.ByName(trimmed); ok && filepath.Clean(ws.Path) == filepath.Clean(resolved) {
-			return true
+		if ws, ok := env.Workspaces.ByName(trimmed); ok {
+			if filepath.Clean(ws.Path) == cleanRes || (ws.RealPath != "" && filepath.Clean(ws.RealPath) == cleanRes) {
+				return true
+			}
 		}
 	}
 	if _, err := os.Stat(filepath.Join(resolved, ".git")); err == nil {
@@ -1611,7 +1637,7 @@ func (b *ShellGitBinder) resolveGitDirAndTailInEnv(env *sandbox.ExecutionEnv, ar
 		tail, err := optionalGitTailArgs(args)
 		return repoDir, tail, err
 	}
-	// Only treat a bare string first arg to git.diff/git.log/git.show as repoDir when it is a workspace alias,
+	// Only treat a bare string first arg to git.diff/git.log/git.show as repoDir when it is a workspace root alias,
 	// an absolute path, or has its own `.git` entry — never a plain subdirectory of the current repo.
 	if s, ok := args[0].(string); ok && !strings.HasPrefix(strings.TrimSpace(s), "-") {
 		trimmed := strings.TrimSpace(s)
@@ -1625,6 +1651,36 @@ func (b *ShellGitBinder) resolveGitDirAndTailInEnv(env *sandbox.ExecutionEnv, ar
 							rest, err = optionalGitTailArgs(args[1:])
 						}
 						return resolved, rest, err
+					}
+					// `@alias/subpath` targeting a subdirectory or file inside a workspace (not the workspace root
+					// and not a nested .git repo): run git in the workspace root and filter to the relative path.
+					if strings.HasPrefix(trimmed, "@") && env != nil && env.Workspaces != nil {
+						if _, ws, ok := env.Workspaces.ExpandAliasPath(env.Cwd, trimmed); ok {
+							if wsRoot, wErr := b.Policy.ResolveAndCheckRead(baseCwd, ws.Path); wErr == nil {
+								if rel, rErr := filepath.Rel(wsRoot, resolved); rErr == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+									var rest []string
+									if len(args) > 1 {
+										var tailErr error
+										rest, tailErr = optionalGitTailArgs(args[1:])
+										if tailErr != nil {
+											return "", nil, tailErr
+										}
+									}
+									hasDash := false
+									for _, a := range rest {
+										if a == "--" {
+											hasDash = true
+											break
+										}
+									}
+									if !hasDash {
+										rest = append(rest, "--")
+									}
+									rest = append(rest, filepath.ToSlash(rel))
+									return wsRoot, rest, nil
+								}
+							}
+						}
 					}
 				}
 			}

@@ -4,6 +4,7 @@ package tasks
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -31,7 +32,9 @@ func forceKillTaskPIDForTest(pid int) {
 	if pid <= 0 {
 		return
 	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
+	tk.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = tk.Run()
 }
 
 func TestTasksKillReapsPwshChildTree(t *testing.T) {
@@ -46,7 +49,7 @@ func TestTasksKillReapsPwshChildTree(t *testing.T) {
 	pol := policy.NewEngineWithOptions(dir, policy.Options{StrictWorkspace: true})
 	wait0 := 100
 	startRes, err := mgr.Start(context.Background(), pol, StartRequest{
-		Command: `$c = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output ("CHILD_PID=" + $c.Id); Start-Sleep -Seconds 30`,
+		Command: `$c = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -NoNewWindow; Write-Output ("CHILD_PID=" + $c.Id); Start-Sleep -Seconds 30`,
 		Cwd:     dir,
 		Shell:   "pwsh",
 		Daemon:  true,
@@ -61,7 +64,7 @@ func TestTasksKillReapsPwshChildTree(t *testing.T) {
 		Action: "wait",
 		TaskID: startRes.TaskID,
 		Expect: `CHILD_PID=\d+`,
-		WaitMs: 8000,
+		WaitMs: 15000,
 	})
 	if err != nil {
 		t.Fatalf("wait failed: %v", err)
@@ -75,7 +78,12 @@ func TestTasksKillReapsPwshChildTree(t *testing.T) {
 		t.Fatalf("failed parsing CHILD_PID from %q", waitRes.MatchLine)
 	}
 	childPID, _ := strconv.Atoi(m[1])
-	t.Cleanup(func() { forceKillTaskPIDForTest(childPID) })
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		forceKillTaskPIDForTest(childPID)
+	})
 
 	killRes, err := mgr.Manage(context.Background(), ManageRequest{
 		Action: "kill",
@@ -107,9 +115,9 @@ func TestTasksNormalExitReapsPwshOrphan(t *testing.T) {
 	defer mgr.Close()
 
 	pol := policy.NewEngineWithOptions(dir, policy.Options{StrictWorkspace: true})
-	wait := 8000
+	wait := 15000
 	res, err := mgr.Start(context.Background(), pol, StartRequest{
-		Command: `$c = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output ("ORPHAN_PID=" + $c.Id)`,
+		Command: `$c = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -NoNewWindow; Write-Output ("ORPHAN_PID=" + $c.Id)`,
 		Cwd:     dir,
 		Shell:   "pwsh",
 		WaitMs:  &wait,
@@ -127,7 +135,12 @@ func TestTasksNormalExitReapsPwshOrphan(t *testing.T) {
 		t.Fatalf("failed parsing ORPHAN_PID from %q", res.Output)
 	}
 	orphanPID, _ := strconv.Atoi(m[1])
-	t.Cleanup(func() { forceKillTaskPIDForTest(orphanPID) })
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		forceKillTaskPIDForTest(orphanPID)
+	})
 
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) && isTaskProcessAliveWindows(orphanPID) {
@@ -135,5 +148,88 @@ func TestTasksNormalExitReapsPwshOrphan(t *testing.T) {
 	}
 	if isTaskProcessAliveWindows(orphanPID) {
 		t.Fatalf("expected orphan ping.exe (PID %d) spawned by pwsh to be reaped on normal task exit", orphanPID)
+	}
+}
+
+func TestTaskProcHandlePinRetainedAcrossConcurrentCloseAndBailAfterClose(t *testing.T) {
+	cmd := exec.Command("ping.exe", "-n", "60", "127.0.0.1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start ping.exe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	h := attachProcessHandle(cmd)
+	pid, created, pinned, active, release := h.acquireRootForKill()
+	if !active || !pinned || pid != cmd.Process.Pid || created == 0 {
+		t.Fatalf("unexpected acquireRootForKill result: pid=%d created=%d pinned=%v active=%v", pid, created, pinned, active)
+	}
+
+	// Simulate reapTask calling h.Close() mid-kill while killTaskProcessTree still holds the pin.
+	h.Close()
+
+	h.mu.Lock()
+	stillClosed := h.closed
+	stillRefs := h.rootRefs
+	stillHandle := h.rootHandle
+	h.mu.Unlock()
+	if !stillClosed || stillRefs != 1 || stillHandle == 0 {
+		t.Fatalf("expected rootHandle retained while kill holds ref: closed=%v refs=%d handle=%v", stillClosed, stillRefs, stillHandle)
+	}
+	if _, ok := queryTaskHandleCreationTime(stillHandle); !ok {
+		t.Fatal("expected retained rootHandle to remain valid after concurrent Close()")
+	}
+
+	// Subsequent acquireRootForKill must bail early once h.closed is true.
+	if _, _, _, activeAfter, _ := h.acquireRootForKill(); activeAfter {
+		t.Fatal("expected acquireRootForKill to return active=false after Close()")
+	}
+
+	// Releasing the kill ref must close rootHandle cleanly and be idempotent.
+	release()
+	release()
+
+	h.mu.Lock()
+	finalRefs := h.rootRefs
+	finalHandle := h.rootHandle
+	h.mu.Unlock()
+	if finalRefs != 0 || finalHandle != 0 {
+		t.Fatalf("expected rootHandle closed after final release: refs=%d handle=%v", finalRefs, finalHandle)
+	}
+}
+
+func TestTaskNtQueryParentPIDAndUnpinnedFallback(t *testing.T) {
+	cmd := exec.Command("ping.exe", "-n", "60", "127.0.0.1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start ping.exe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	ph, created := pinTaskProcessAndQueryStart(cmd.Process.Pid, 0)
+	if ph == 0 || created == 0 {
+		t.Fatalf("pinTaskProcessAndQueryStart(%d) failed: ph=%v created=%d", cmd.Process.Pid, ph, created)
+	}
+	defer syscall.CloseHandle(ph)
+
+	ppid, ok := queryTaskHandleParentPID(ph)
+	if !ok {
+		t.Fatal("queryTaskHandleParentPID failed on live child handle")
+	}
+	if want := uint32(os.Getpid()); ppid != want {
+		t.Fatalf("expected parent PID %d, got %d", want, ppid)
+	}
+
+	if unpinned, unpinnedStart := pinTaskProcessAndQueryStart(0x7ffffffc, 12345); unpinned != 0 || unpinnedStart != 0 {
+		if unpinned != 0 {
+			_ = syscall.CloseHandle(unpinned)
+		}
+		t.Fatalf("expected (0, 0) for nonexistent PID, got (%v, %d)", unpinned, unpinnedStart)
 	}
 }

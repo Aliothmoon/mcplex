@@ -13,6 +13,7 @@ import (
 	"github.com/aliothmoon/mcplex/pkg/policy"
 	"github.com/aliothmoon/mcplex/pkg/sandbox"
 	"github.com/aliothmoon/mcplex/pkg/skill"
+	"github.com/aliothmoon/mcplex/pkg/workspace"
 )
 
 func TestShExecAndShRunBadArgsAndNotFoundHints(t *testing.T) {
@@ -249,9 +250,15 @@ func TestLookPathInCustomPATHSupportsDottedBinaryNamesOnWindows(t *testing.T) {
 	if err := os.WriteFile(plainBat, []byte("@echo off\r\necho ok\r\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Even if a non-executable extensionless/data file named "tool.1" exists alongside "tool.1.bat",
+	// PATHEXT candidates must be checked before the bare name on Windows.
+	dottedRaw := filepath.Join(dir, "tool.1")
+	if err := os.WriteFile(dottedRaw, []byte("not executable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	got, ok := lookPathInCustomPATH("tool.1", dir)
 	if !ok || !strings.EqualFold(filepath.Clean(got), filepath.Clean(dottedBat)) {
-		t.Fatalf("expected tool.1 -> %s, got ok=%v path=%q", dottedBat, ok, got)
+		t.Fatalf("expected tool.1 -> %s (PATHEXT before bare), got ok=%v path=%q", dottedBat, ok, got)
 	}
 	gotExact, okExact := lookPathInCustomPATH("run.bat", dir)
 	if !okExact || !strings.EqualFold(filepath.Clean(gotExact), filepath.Clean(plainBat)) {
@@ -486,5 +493,125 @@ func TestMetadataDocDriftAlignment(t *testing.T) {
 				t.Fatalf("skill topic %q missing %q:\n%s", tc.topic, w, body)
 			}
 		}
+	}
+}
+
+func TestGitAliasSubdirAndStatusBranchValidation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	dirA, dirB, _, wsSet, binders, pol := setupMultiWorkspaceSandbox(t, true)
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+	}
+
+	// Setup alpha with root file + pkg/inside.txt
+	if err := os.MkdirAll(filepath.Join(dirA, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "pkg", "inside.txt"), []byte("pkg-v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(dirA, "init", "-q")
+	runGit(dirA, "add", ".")
+	runGit(dirA, "commit", "-q", "-m", "init alpha")
+	_ = os.WriteFile(filepath.Join(dirA, "only-a.txt"), []byte("alpha-root-v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirA, "pkg", "inside.txt"), []byte("pkg-v2\n"), 0o644)
+
+	// Setup beta with root file + sub/nested.txt and a second commit touching only root b.go
+	runGit(dirB, "init", "-q")
+	runGit(dirB, "add", ".")
+	runGit(dirB, "commit", "-q", "-m", "init beta")
+	_ = os.WriteFile(filepath.Join(dirB, "b.go"), []byte("package b\n// root-only-beta\n"), 0o644)
+	runGit(dirB, "add", "b.go")
+	runGit(dirB, "commit", "-q", "-m", "beta-root-only")
+	_ = os.WriteFile(filepath.Join(dirB, "b.go"), []byte("package b\n// root-dirty-beta\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirB, "sub", "nested.txt"), []byte("nested-dirty-beta\n"), 0o644)
+
+	res := runMultiWS(t, binders, wsSet, `
+		const diffAlphaPkg = await git.diff("@alpha/pkg");
+		const diffAlphaRoot = await git.diff("@alpha");
+		const logBetaSub = await git.log("@beta/sub");
+		const diffBetaSub = await git.diff("@beta/sub");
+
+		async function catchErr(fn: () => Promise<any>) {
+			try { await fn(); return "OK"; }
+			catch (e: any) { return e.name + ":" + e.message; }
+		}
+		const statusUnknownOpt = await catchErr(() => (git.status as any)({ short: true }));
+		const branchUnknownOpt = await catchErr(() => (git.branch as any)({ all: true }));
+		const branchFlagStr = await catchErr(() => git.branch("-a"));
+		const statusFlagStr = await catchErr(() => git.status("--short"));
+
+		return {
+			diffAlphaPkg, diffAlphaRoot, logBetaSub, diffBetaSub,
+			statusUnknownOpt, branchUnknownOpt, branchFlagStr, statusFlagStr,
+		};
+	`)
+	m := res.Value.(map[string]any)
+	if out := m["diffAlphaPkg"].(string); !strings.Contains(out, "pkg-v2") || strings.Contains(out, "alpha-root-v2") {
+		t.Fatalf("git.diff('@alpha/pkg') must filter to pkg/, got:\n%s", out)
+	}
+	if out := m["diffAlphaRoot"].(string); !strings.Contains(out, "pkg-v2") || !strings.Contains(out, "alpha-root-v2") {
+		t.Fatalf("git.diff('@alpha') must remain repo-wide, got:\n%s", out)
+	}
+	if out := m["logBetaSub"].(string); !strings.Contains(out, "init beta") || strings.Contains(out, "beta-root-only") {
+		t.Fatalf("git.log('@beta/sub') must filter to beta/sub, got:\n%s", out)
+	}
+	if out := m["diffBetaSub"].(string); !strings.Contains(out, "nested-dirty-beta") || strings.Contains(out, "root-dirty-beta") {
+		t.Fatalf("git.diff('@beta/sub') must filter to beta/sub, got:\n%s", out)
+	}
+	for _, k := range []string{"statusUnknownOpt", "branchUnknownOpt"} {
+		got := m[k].(string)
+		if !strings.HasPrefix(got, "BadArgs:") || !strings.Contains(got, "git.query") {
+			t.Fatalf("%s: expected BadArgs mentioning git.query, got %q", k, got)
+		}
+	}
+	for _, k := range []string{"branchFlagStr", "statusFlagStr"} {
+		got := m[k].(string)
+		if !strings.HasPrefix(got, "BadArgs:") || !strings.Contains(got, "git.query") {
+			t.Fatalf("%s: expected BadArgs mentioning git.query (not NotFound), got %q", k, got)
+		}
+	}
+
+	// Non-directory workspace target must format a non-empty path in the BadArgs error.
+	filePath := filepath.Join(dirA, "only-a.txt")
+	fileWS := workspace.NewSet(
+		workspace.Workspace{Name: "alpha", Path: dirA, RealPath: dirA, Mode: workspace.AccessReadWrite},
+		workspace.Workspace{Name: "filews", Path: filePath, RealPath: filePath, Mode: workspace.AccessReadWrite},
+	)
+	sgb := &ShellGitBinder{Policy: pol}
+	_, err := sgb.resolveGitRepoDirOnlyInEnv(&sandbox.ExecutionEnv{Cwd: dirA, Workspaces: fileWS}, []any{map[string]any{"workspace": "filews"}})
+	if err == nil {
+		t.Fatal("expected error for non-directory workspace")
+	}
+	if strings.HasPrefix(err.Error(), " is not a directory") || !strings.Contains(err.Error(), "only-a.txt") {
+		t.Fatalf("expected non-empty path in not-a-directory error, got %q", err.Error())
+	}
+}
+
+func TestTxEditSingleHunkObjectThirdOptsArg(t *testing.T) {
+	_, dirB, _, wsSet, binders, _ := setupMultiWorkspaceSandbox(t, true)
+	res := runMultiWS(t, binders, wsSet, `
+		const t = await tx.begin();
+		await t.edit("b.go", { target: "from-b", replacement: "from-b-single-hunk-opts" }, { workspace: "beta" });
+		await t.commit();
+		return await fs.read("b.go", { workspace: "beta" });
+	`)
+	if got, _ := res.Value.(string); !strings.Contains(got, "from-b-single-hunk-opts") {
+		t.Fatalf("expected single-hunk t.edit 3rd opts arg to edit beta/b.go, got:\n%s", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dirB, "b.go"))
+	if err != nil || !strings.Contains(string(raw), "from-b-single-hunk-opts") {
+		t.Fatalf("beta/b.go not updated on disk: err=%v content=%q", err, string(raw))
 	}
 }

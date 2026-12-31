@@ -212,10 +212,10 @@ func lookPathInCustomPATH(file, pathEnv string) (string, bool) {
 		if hasKnownExt {
 			exts = []string{""}
 		} else {
+			exts = append(exts, pathExts...)
 			if fileExt != "" {
 				exts = append(exts, "")
 			}
-			exts = append(exts, pathExts...)
 		}
 	} else {
 		exts = []string{""}
@@ -355,7 +355,7 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		switch {
-		case timedOut || parentCtx.Err() != nil:
+		case timedOut || parentErr != nil:
 			exitCode = -1
 		case errors.As(runErr, &exitErr):
 			exitCode = exitErr.ExitCode()
@@ -384,7 +384,7 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 		case timedOut:
 			finalStatus = "timeout"
 			summary = fmt.Sprintf("timeout · %dms", durMs)
-		case parentCtx.Err() != nil:
+		case parentErr != nil:
 			finalStatus = "canceled"
 			summary = fmt.Sprintf("canceled · %dms", durMs)
 		case exitCode != 0 || spawnErr != "":

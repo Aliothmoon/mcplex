@@ -15,15 +15,17 @@ import (
 )
 
 var (
-	capKernel32                 = syscall.NewLazyDLL("kernel32.dll")
-	procCreateJobObjectW        = capKernel32.NewProc("CreateJobObjectW")
-	procSetInformationJobObject = capKernel32.NewProc("SetInformationJobObject")
-	procQueryInformationJobObj  = capKernel32.NewProc("QueryInformationJobObject")
-	procAssignProcessToJobObj   = capKernel32.NewProc("AssignProcessToJobObject")
-	procTerminateJobObject      = capKernel32.NewProc("TerminateJobObject")
-	procOpenProcess             = capKernel32.NewProc("OpenProcess")
-	procTerminateProcess        = capKernel32.NewProc("TerminateProcess")
-	procQueryFullProcessImageW  = capKernel32.NewProc("QueryFullProcessImageNameW")
+	capKernel32                   = syscall.NewLazyDLL("kernel32.dll")
+	procCreateJobObjectW          = capKernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = capKernel32.NewProc("SetInformationJobObject")
+	procQueryInformationJobObj    = capKernel32.NewProc("QueryInformationJobObject")
+	procAssignProcessToJobObj     = capKernel32.NewProc("AssignProcessToJobObject")
+	procTerminateJobObject        = capKernel32.NewProc("TerminateJobObject")
+	procOpenProcess               = capKernel32.NewProc("OpenProcess")
+	procTerminateProcess          = capKernel32.NewProc("TerminateProcess")
+	procQueryFullProcessImageW    = capKernel32.NewProc("QueryFullProcessImageNameW")
+	capNtdll                      = syscall.NewLazyDLL("ntdll.dll")
+	procNtQueryInformationProcess = capNtdll.NewProc("NtQueryInformationProcess")
 )
 
 const (
@@ -34,6 +36,7 @@ const (
 	processTerminate                  = 0x0001
 	processSetQuota                   = 0x0100
 	processQueryLimitedInformation    = 0x1000
+	processBasicInformationClass      = 0
 )
 
 type jobObjectBasicLimitInformation struct {
@@ -77,6 +80,34 @@ type procSnapshotEntry struct {
 	exeBase string
 }
 
+type processBasicInformation struct {
+	ExitStatus                   int32
+	PebBaseAddress               uintptr
+	AffinityMask                 uintptr
+	BasePriority                 int32
+	UniqueProcessId              uintptr
+	InheritedFromUniqueProcessId uintptr
+}
+
+func queryHandleParentPID(ph syscall.Handle) (uint32, bool) {
+	if ph == 0 || procNtQueryInformationProcess.Find() != nil {
+		return 0, false
+	}
+	var pbi processBasicInformation
+	var retLen uint32
+	status, _, _ := procNtQueryInformationProcess.Call(
+		uintptr(ph),
+		processBasicInformationClass,
+		uintptr(unsafe.Pointer(&pbi)),
+		uintptr(unsafe.Sizeof(pbi)),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if uint32(status) != 0 {
+		return 0, false
+	}
+	return uint32(pbi.InheritedFromUniqueProcessId), true
+}
+
 // sharedHostDaemons lists machine-wide tool daemons (like Android `adb.exe` server, `sccache.exe`,
 // and MSVC `mspdbsrv.exe`) that tools auto-spawn lazily via DETACHED_PROCESS without CREATE_BREAKAWAY_FROM_JOB.
 // When a command exits normally (not timed out or canceled), preserving these daemons prevents `sh.run`/`sh.exec`
@@ -104,10 +135,13 @@ func configureManagedCmd(cmd *exec.Cmd) {
 				return nil
 			}
 			pid := cmd.Process.Pid
-			if created, ok := queryProcessCreationTimeByPID(pid); ok {
-				reapDescendantsWindows(pid, created, true)
+			if ph, created := pinProcessAndQueryStart(pid, 0); ph != 0 {
+				defer syscall.CloseHandle(ph)
+				if created > 0 {
+					reapDescendantsWindows(pid, created, true)
+				}
+				killProcessTreeWindows(pid)
 			}
-			killProcessTreeWindows(pid)
 			return cmd.Process.Kill()
 		}
 		// Force-close inherited stdout/stderr pipes if any grandchild process still holds handles
@@ -141,22 +175,26 @@ func runManagedCmd(cmd *exec.Cmd) error {
 			canceled = true
 			pid := rootPID
 			created := rootStart
+			hasPin := rootHandle != 0
 			jobMu.Unlock()
 
-			if pid <= 0 && cmd.Process != nil {
-				pid = cmd.Process.Pid
-			}
-			if created == 0 && pid > 0 {
-				if ct, ok := queryProcessCreationTimeByPID(pid); ok {
-					created = ct
-				} else {
-					created = beforeStart
+			if !hasPin {
+				if pid <= 0 && cmd.Process != nil {
+					pid = cmd.Process.Pid
+				}
+				if pid > 0 {
+					var localPin syscall.Handle
+					localPin, created = pinProcessAndQueryStart(pid, beforeStart)
+					if localPin != 0 {
+						hasPin = true
+						defer syscall.CloseHandle(localPin)
+					}
 				}
 			}
 
-			// Walk and kill broken-away descendants + run taskkill /T while root PID is still alive,
+			// Walk and kill broken-away descendants + run taskkill /T while root PID is pinned and alive,
 			// BEFORE TerminateJobObject kills the root PID.
-			if pid > 0 {
+			if hasPin && pid > 0 && created > 0 {
 				reapDescendantsWindows(pid, created, true)
 			}
 			cancelErr := origCancel()
@@ -169,7 +207,7 @@ func runManagedCmd(cmd *exec.Cmd) error {
 			jobMu.Unlock()
 
 			// Final sweep for any broken-away child spawned right before root exited.
-			if pid > 0 {
+			if hasPin && pid > 0 && created > 0 {
 				reapDescendantsWindows(pid, created, true)
 			}
 			return cancelErr
@@ -193,22 +231,6 @@ func runManagedCmd(cmd *exec.Cmd) error {
 	alreadyCanceled := canceled
 	jobMu.Unlock()
 
-	if alreadyCanceled {
-		if pid > 0 {
-			reapDescendantsWindows(pid, created, true)
-			killProcessTreeWindows(pid)
-			_ = cmd.Process.Kill()
-		}
-		jobMu.Lock()
-		if !jobClosed && jobHandle != 0 {
-			_, _, _ = procTerminateJobObject.Call(uintptr(jobHandle), 1)
-		}
-		jobMu.Unlock()
-		if pid > 0 {
-			reapDescendantsWindows(pid, created, true)
-		}
-	}
-
 	defer func() {
 		jobMu.Lock()
 		if jobClosed {
@@ -231,14 +253,14 @@ func runManagedCmd(cmd *exec.Cmd) error {
 		}
 
 		if wasCanceled {
-			if p > 0 {
+			if pinned != 0 && p > 0 && cs > 0 {
 				reapDescendantsWindows(p, cs, true)
 			}
 			if h != 0 {
 				_, _, _ = procTerminateJobObject.Call(uintptr(h), 1)
 				_ = syscall.CloseHandle(h)
 			}
-			if p > 0 {
+			if pinned != 0 && p > 0 && cs > 0 {
 				reapDescendantsWindows(p, cs, true)
 			}
 			return
@@ -247,10 +269,28 @@ func runManagedCmd(cmd *exec.Cmd) error {
 		if h != 0 {
 			finishJobPreservingHostDaemons(h)
 		}
-		if p > 0 {
+		if pinned != 0 && p > 0 && cs > 0 {
 			reapDescendantsWindows(p, cs, true)
 		}
 	}()
+
+	if alreadyCanceled {
+		if rh != 0 && pid > 0 {
+			if created > 0 {
+				reapDescendantsWindows(pid, created, true)
+			}
+			killProcessTreeWindows(pid)
+		}
+		_ = cmd.Process.Kill()
+		jobMu.Lock()
+		if !jobClosed && jobHandle != 0 {
+			_, _, _ = procTerminateJobObject.Call(uintptr(jobHandle), 1)
+		}
+		jobMu.Unlock()
+		if rh != 0 && pid > 0 && created > 0 {
+			reapDescendantsWindows(pid, created, true)
+		}
+	}
 
 	return cmd.Wait()
 }
@@ -429,11 +469,11 @@ func queryProcessCreationTimeByPID(pid int) (uint64, bool) {
 
 func pinProcessAndQueryStart(pid int, fallbackStart uint64) (syscall.Handle, uint64) {
 	if pid <= 0 {
-		return 0, fallbackStart
+		return 0, 0
 	}
 	ph, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
 	if ph == 0 {
-		return 0, fallbackStart
+		return 0, 0
 	}
 	if ct, ok := queryHandleCreationTime(syscall.Handle(ph)); ok && ct > 0 {
 		return syscall.Handle(ph), ct
@@ -461,8 +501,9 @@ func waitHandlesBounded(handles []syscall.Handle, budget time.Duration) {
 
 // reapDescendantsWindows walks active Windows processes via CreateToolhelp32Snapshot to find
 // and terminate descendants of rootPID (including processes that silently broke out of a Job Object,
-// such as children of MSIX WindowsApps\pwsh.exe). Creation-time checks guard against PID reuse,
-// and sharedHostDaemons (and their children) are skipped when preserveDaemons is true.
+// such as children of MSIX WindowsApps\pwsh.exe). Creation-time and NtQueryInformationProcess
+// parent-PID checks on each opened handle guard against PID reuse, and sharedHostDaemons
+// (and their children) are skipped when preserveDaemons is true.
 func reapDescendantsWindows(rootPID int, rootStart uint64, preserveDaemons bool) {
 	if rootPID <= 0 || rootStart == 0 {
 		return
@@ -499,8 +540,10 @@ func reapDescendantsWindows(rootPID int, rootStart uint64, preserveDaemons bool)
 		}
 		_ = syscall.CloseHandle(snap)
 
+		passParentStart := make(map[uint32]uint64, len(parentCreation))
 		queue := make([]uint32, 0, len(parentCreation))
-		for ppid := range parentCreation {
+		for ppid, start := range parentCreation {
+			passParentStart[ppid] = start
 			queue = append(queue, ppid)
 		}
 
@@ -508,7 +551,7 @@ func reapDescendantsWindows(rootPID int, rootStart uint64, preserveDaemons bool)
 		for len(queue) > 0 {
 			ppid := queue[0]
 			queue = queue[1:]
-			parentStart := parentCreation[ppid]
+			parentStart := passParentStart[ppid]
 
 			for _, child := range byPPID[ppid] {
 				if visited[child.pid] {
@@ -525,13 +568,52 @@ func reapDescendantsWindows(rootPID int, rootStart uint64, preserveDaemons bool)
 				)
 				if phRaw == 0 {
 					visited[child.pid] = true
+					// Intermediate child may have exited between snapshot and OpenProcess, or denied
+					// PROCESS_TERMINATE. Try a read-only handle to verify & pin if still live; otherwise
+					// still traverse its snapshot-time grandchildren in this pass so live grandchildren
+					// are not leaked (without persisting an unpinned PID into subsequent passes).
+					if qphRaw, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(child.pid)); qphRaw != 0 {
+						qph := syscall.Handle(qphRaw)
+						actualPPID, ppidOK := queryHandleParentPID(qph)
+						childStart, startOK := queryHandleCreationTime(qph)
+						exeBase := queryProcessBaseNameLower(qph)
+						if exeBase == "" {
+							exeBase = child.exeBase
+						}
+						if preserveDaemons && sharedHostDaemons[exeBase] {
+							_ = syscall.CloseHandle(qph)
+							continue
+						}
+						if ppidOK && actualPPID == ppid && startOK && childStart >= parentStart {
+							keptHandles = append(keptHandles, qph)
+							parentCreation[child.pid] = childStart
+							passParentStart[child.pid] = childStart
+							queue = append(queue, child.pid)
+							continue
+						}
+						_ = syscall.CloseHandle(qph)
+						if ppidOK && actualPPID != ppid && startOK && childStart >= parentStart && len(byPPID[child.pid]) > 0 {
+							passParentStart[child.pid] = parentStart
+							queue = append(queue, child.pid)
+						}
+						continue
+					}
+					if len(byPPID[child.pid]) > 0 {
+						passParentStart[child.pid] = parentStart
+						queue = append(queue, child.pid)
+					}
 					continue
 				}
 				ph := syscall.Handle(phRaw)
-				childStart, ok := queryHandleCreationTime(ph)
-				if !ok || childStart < parentStart {
+				actualPPID, ppidOK := queryHandleParentPID(ph)
+				childStart, startOK := queryHandleCreationTime(ph)
+				if !ppidOK || actualPPID != ppid || !startOK || childStart < parentStart {
 					_ = syscall.CloseHandle(ph)
 					visited[child.pid] = true
+					if ppidOK && actualPPID != ppid && startOK && childStart >= parentStart && len(byPPID[child.pid]) > 0 {
+						passParentStart[child.pid] = parentStart
+						queue = append(queue, child.pid)
+					}
 					continue
 				}
 				exeBase := queryProcessBaseNameLower(ph)
@@ -546,6 +628,7 @@ func reapDescendantsWindows(rootPID int, rootStart uint64, preserveDaemons bool)
 
 				visited[child.pid] = true
 				parentCreation[child.pid] = childStart
+				passParentStart[child.pid] = childStart
 				queue = append(queue, child.pid)
 				toKill = append(toKill, ph)
 			}
@@ -579,14 +662,22 @@ func queryProcessBaseNameLower(ph syscall.Handle) string {
 }
 
 func killCmdProcessTree(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
 		return
 	}
 	pid := cmd.Process.Pid
-	if created, ok := queryProcessCreationTimeByPID(pid); ok {
-		reapDescendantsWindows(pid, created, true)
+	if ph, created := pinProcessAndQueryStart(pid, 0); ph != 0 {
+		defer syscall.CloseHandle(ph)
+		if created > 0 {
+			reapDescendantsWindows(pid, created, true)
+		}
+		killProcessTreeWindows(pid)
+		_ = cmd.Process.Kill()
+		if created > 0 {
+			reapDescendantsWindows(pid, created, true)
+		}
+		return
 	}
-	killProcessTreeWindows(pid)
 	_ = cmd.Process.Kill()
 }
 

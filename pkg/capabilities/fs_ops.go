@@ -228,10 +228,10 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 						beforeDst, _ = os.ReadFile(absTo)
 					}
 				}
+				defer InvalidateOutlineCache(absTo)
 				if cpErr := copyFile(absFrom, absTo); cpErr != nil {
 					return nil, cpErr
 				}
-				InvalidateOutlineCache(absTo)
 				if b.Events.Active() {
 					var afterDst []byte
 					if info.Size() <= 256*1024 {
@@ -255,7 +255,9 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			var pairs []copyPair
 			var dstPaths []string
 			visitedDirs := map[string]bool{}
+			startDir := absFrom
 			if realRoot, rErr := policy.EvalRealPath(absFrom); rErr == nil {
+				startDir = realRoot
 				visitedDirs[normalizeLockKey(realRoot)] = true
 			} else {
 				visitedDirs[normalizeLockKey(absFrom)] = true
@@ -351,7 +353,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 					return nil
 				})
 			}
-			if walkErr := collectDir(absFrom, ""); walkErr != nil {
+			if walkErr := collectDir(startDir, ""); walkErr != nil {
 				return nil, walkErr
 			}
 			if b.Locks != nil && len(dstPaths) > 0 {
@@ -364,12 +366,18 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if err := os.MkdirAll(absTo, 0o755); err != nil {
 				return nil, err
 			}
+			copiedDsts := make([]string, 0, len(pairs))
+			defer func() {
+				if len(copiedDsts) > 0 {
+					InvalidateOutlineCache(copiedDsts...)
+				}
+			}()
 			for _, pair := range pairs {
+				copiedDsts = append(copiedDsts, pair.dst)
 				if err := copyFile(pair.src, pair.dst); err != nil {
 					return nil, err
 				}
 			}
-			InvalidateOutlineCache(dstPaths...)
 			return nil, nil
 		},
 	}

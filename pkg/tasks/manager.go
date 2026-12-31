@@ -514,8 +514,9 @@ func (m *Manager) reapTask(tk *managedTask) {
 		close(timeoutDone)
 	}
 
+	endedAt := time.Now()
+
 	tk.mu.Lock()
-	tk.endedAt = time.Now()
 	if tk.file != nil {
 		_ = tk.file.Close()
 		tk.file = nil
@@ -524,7 +525,15 @@ func (m *Manager) reapTask(tk *managedTask) {
 		_ = tk.stdin.Close()
 		tk.stdinClosed = true
 	}
-	tk.proc.release()
+	proc := tk.proc
+	tk.mu.Unlock()
+
+	// Release the Win32 Job Object and reap any broken-away descendants outside tk.mu
+	// so blocking handle waits / process-tree walks never stall concurrent readers or killers.
+	proc.release()
+
+	tk.mu.Lock()
+	tk.endedAt = endedAt
 
 	exitCode := 0
 	if waitErr != nil {

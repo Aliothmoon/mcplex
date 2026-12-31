@@ -132,7 +132,7 @@ func findPwsh() (string, error) {
 func findWindowsPwsh(pathEnv string, programFilesDirs []string, fallback string) string {
 	for _, dir := range filepath.SplitList(pathEnv) {
 		dir = strings.Trim(strings.TrimSpace(dir), `"`)
-		if dir == "" {
+		if dir == "" || !filepath.IsAbs(dir) {
 			continue
 		}
 		cand := filepath.Join(dir, "pwsh.exe")
@@ -146,7 +146,7 @@ func findWindowsPwsh(pathEnv string, programFilesDirs []string, fallback string)
 	seen := map[string]bool{}
 	for _, root := range programFilesDirs {
 		root = strings.Trim(strings.TrimSpace(root), `"`)
-		if root == "" {
+		if root == "" || !filepath.IsAbs(root) {
 			continue
 		}
 		key := strings.ToLower(filepath.Clean(root))

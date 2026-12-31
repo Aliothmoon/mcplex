@@ -1503,7 +1503,15 @@ func resolveWithSymlinks(baseDir, p string) (absPath string, realPath string, er
 	}
 	realPath, err = evalSymlinksExisting(absPath)
 	if err != nil {
-		return absPath, absPath, nil
+		if isNotExistRealPathErr(err) {
+			return absPath, absPath, nil
+		}
+		return "", "", &PolicyError{
+			Decision: DecisionDeny,
+			Action:   "path",
+			Target:   p,
+			Reason:   "failed to resolve path safely: " + err.Error(),
+		}
 	}
 	return absPath, realPath, nil
 }
@@ -1524,9 +1532,16 @@ func evalSymlinksExisting(absPath string) (string, error) {
 	return evalSymlinksExistingDepth(absPath, 0)
 }
 
+const maxRealPathDepth = 16
+
+var (
+	errBlockedDevicePath = errors.New("blocked Windows device or volume mount point path")
+	errRealPathLoop      = errors.New("too many levels of symbolic links or junctions")
+)
+
 func evalSymlinksExistingDepth(absPath string, depth int) (string, error) {
-	if depth > 16 {
-		return absPath, errors.New("too many levels of symbolic links or junctions")
+	if depth > maxRealPathDepth {
+		return "", errRealPathLoop
 	}
 	cur := absPath
 	var tail []string
@@ -1537,6 +1552,9 @@ func evalSymlinksExistingDepth(absPath string, depth int) (string, error) {
 				resolved = filepath.Join(resolved, tail[i])
 			}
 			return filepath.Clean(resolved), nil
+		}
+		if !isNotExistRealPathErr(err) {
+			return "", err
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

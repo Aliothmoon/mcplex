@@ -156,9 +156,12 @@ func (c *extendableDeadlineCtx) extendOrNote(op string, need time.Duration) bool
 		return false
 	}
 	if c.explicit {
+		now := time.Now()
 		outerBudget := c.deadline.Sub(c.startedAt)
-		if need > outerBudget {
-			rem := time.Until(c.deadline).Round(time.Millisecond)
+		remaining := c.deadline.Sub(now)
+		startupEqualJitter := need == outerBudget && now.Sub(c.startedAt) < 250*time.Millisecond
+		if need > remaining && !startupEqualJitter {
+			rem := remaining.Round(time.Millisecond)
 			if rem < 0 {
 				rem = 0
 			}

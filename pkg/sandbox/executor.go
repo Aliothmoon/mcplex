@@ -134,40 +134,43 @@ var sandboxExecSeq atomic.Int64
 
 // ExecutionEnv represents one isolated VM run and provides safe host binding helpers.
 type ExecutionEnv struct {
-	ExecID        string
-	Ctx           context.Context
-	deadlineCtx   *extendableDeadlineCtx
-	Cwd           string
-	Workspaces    *workspace.WorkspaceSet
-	VM            *goja.Runtime
-	loopCh        chan loopAction
-	deliverFn     goja.Callable
-	makeErrFn     goja.Callable
-	hostObjProto  *goja.Object
-	opSeq         atomic.Int32
-	maxOps        int
-	onOpStart     func(capability, target string, seq int)
-	tracesMu      sync.Mutex
-	traces        []OpTrace
-	inFlightMu    sync.Mutex
-	inFlight      map[int]inFlightEntry
-	asyncWG       sync.WaitGroup
-	logsMu        sync.Mutex
-	logs          []string
-	logBytes      int
-	logDepth      int // VM-thread only: guards console.log re-entrancy via property getters
-	pendingOps    atomic.Int32
-	vmActiveAsync int // VM-thread only: count of unsettled async ops
-	loopTurn      int // VM-thread only: increments on each loopCh turn
-	asyncWaveTurn int // VM-thread only: loopTurn in which the active parallel async wave started
-	waveSeq       int // VM-thread only: increments whenever a new serial step or parallel wave starts
-	startedAt     time.Time
-	cleanupFns    []func()
-	warnMu        sync.Mutex
-	warnings      []string
-	warnCount     map[string]int
-	compiled      *compiler.CompileResult
-	asyncErr      error // VM-thread only: first exception/interrupt raised outside the main promise chain
+	ExecID          string
+	Ctx             context.Context
+	deadlineCtx     *extendableDeadlineCtx
+	Cwd             string
+	Workspaces      *workspace.WorkspaceSet
+	VM              *goja.Runtime
+	loopCh          chan loopAction
+	deliverFn       goja.Callable
+	makeErrFn       goja.Callable
+	hostObjProto    *goja.Object
+	tapStateObj     *goja.Object
+	opSeq           atomic.Int32
+	maxOps          int
+	opCounts        map[string]int // VM-thread only: count of dispatched ops per capability within budget
+	budgetRejectOps int            // VM-thread only: count of recorded op-budget rejection traces
+	onOpStart       func(capability, target string, seq int)
+	tracesMu        sync.Mutex
+	traces          []OpTrace
+	inFlightMu      sync.Mutex
+	inFlight        map[int]inFlightEntry
+	asyncWG         sync.WaitGroup
+	logsMu          sync.Mutex
+	logs            []string
+	logBytes        int
+	logDepth        int // VM-thread only: guards console.log re-entrancy via property getters
+	pendingOps      atomic.Int32
+	vmActiveAsync   int // VM-thread only: count of unsettled async ops
+	loopTurn        int // VM-thread only: increments on each loopCh turn
+	asyncWaveTurn   int // VM-thread only: loopTurn in which the active parallel async wave started
+	waveSeq         int // VM-thread only: increments whenever a new serial step or parallel wave starts
+	startedAt       time.Time
+	cleanupFns      []func()
+	warnMu          sync.Mutex
+	warnings        []string
+	warnCount       map[string]int
+	compiled        *compiler.CompileResult
+	asyncErr        error // VM-thread only: first exception/interrupt raised outside the main promise chain
 
 	timersMu      sync.Mutex
 	timers        map[int64]*timerEntry
@@ -272,27 +275,36 @@ func (env *ExecutionEnv) SetNamespace(ns string, asyncMethods map[string]AsyncHo
 	return env.VM.Set(ns, obj)
 }
 
+const maxBudgetRejectionTraces = 5
+
 func (env *ExecutionEnv) wrapSync(capability string, fn SyncHostFunc) func(goja.FunctionCall) goja.Value {
 	return func(call goja.FunctionCall) goja.Value {
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
 		if seq > env.maxOps {
-			msg := opBudgetMessage(capability, env.maxOps, env.getTraces())
-			if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
-				env.waveSeq++
+			msg := opBudgetMessage(capability, env.maxOps, env.opCounts)
+			if env.budgetRejectOps < maxBudgetRejectionTraces {
+				env.budgetRejectOps++
+				if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
+					env.waveSeq++
+				}
+				env.recordTrace(OpTrace{
+					Seq:        seq,
+					Wave:       env.waveSeq,
+					Capability: capability,
+					StartMs:    time.Since(env.startedAt).Milliseconds(),
+					DurationMs: 0,
+					Status:     "error",
+					Kind:       KindError,
+					Error:      msg,
+				})
 			}
-			env.recordTrace(OpTrace{
-				Seq:        seq,
-				Wave:       env.waveSeq,
-				Capability: capability,
-				StartMs:    time.Since(env.startedAt).Milliseconds(),
-				DurationMs: 0,
-				Status:     "error",
-				Kind:       KindError,
-				Error:      msg,
-			})
 			panic(env.newJSHostError(KindError, capability, msg, line, nil))
 		}
+		if env.opCounts == nil {
+			env.opCounts = map[string]int{}
+		}
+		env.opCounts[capability]++
 		exported, argErr := safeExportArgs(env.VM, call.Arguments)
 		if argErr != nil {
 			rethrowIfInterrupted(argErr)
@@ -322,25 +334,37 @@ func (env *ExecutionEnv) wrapSync(capability string, fn SyncHostFunc) func(goja.
 	}
 }
 
+func (env *ExecutionEnv) resolveHostPromise(resolve func(any) error, val goja.Value) error {
+	if env.tapStateObj != nil {
+		_ = env.tapStateObj.Set("suspendThen", true)
+		defer func() { _ = env.tapStateObj.Set("suspendThen", false) }()
+	}
+	return resolve(val)
+}
+
 func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goja.FunctionCall) goja.Value {
 	return func(call goja.FunctionCall) goja.Value {
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
 		if seq > env.maxOps {
-			msg := opBudgetMessage(capability, env.maxOps, env.getTraces())
-			if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
-				env.waveSeq++
+			msg := opBudgetMessage(capability, env.maxOps, env.opCounts)
+			if env.budgetRejectOps < maxBudgetRejectionTraces {
+				env.budgetRejectOps++
+				if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
+					env.waveSeq++
+					env.asyncWaveTurn = env.loopTurn
+				}
+				env.recordTrace(OpTrace{
+					Seq:        seq,
+					Wave:       env.waveSeq,
+					Capability: capability,
+					StartMs:    time.Since(env.startedAt).Milliseconds(),
+					DurationMs: 0,
+					Status:     "error",
+					Kind:       KindError,
+					Error:      msg,
+				})
 			}
-			env.recordTrace(OpTrace{
-				Seq:        seq,
-				Wave:       env.waveSeq,
-				Capability: capability,
-				StartMs:    time.Since(env.startedAt).Milliseconds(),
-				DurationMs: 0,
-				Status:     "error",
-				Kind:       KindError,
-				Error:      msg,
-			})
 			promise, _, reject := env.VM.NewPromise()
 			errVal := env.newJSHostError(KindError, capability, msg, line, nil)
 			if rErr := reject(errVal); rErr != nil {
@@ -350,6 +374,10 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 			}
 			return env.VM.ToValue(promise)
 		}
+		if env.opCounts == nil {
+			env.opCounts = map[string]int{}
+		}
+		env.opCounts[capability]++
 		exported, argErr := safeExportArgs(env.VM, call.Arguments)
 		if argErr != nil {
 			rethrowIfInterrupted(argErr)
@@ -431,7 +459,7 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 						return
 					}
 					val := env.toJSValue(res)
-					if rErr := resolve(val); rErr != nil {
+					if rErr := env.resolveHostPromise(resolve, val); rErr != nil {
 						env.setAsyncErr(rErr)
 						return
 					}
@@ -689,6 +717,7 @@ func Execute(parentCtx context.Context, req ExecRequest, binders ...Binder) (res
 		VM:            vm,
 		loopCh:        make(chan loopAction, 256),
 		maxOps:        maxOps,
+		opCounts:      map[string]int{},
 		onOpStart:     req.OnOpStart,
 		inFlight:      map[int]inFlightEntry{},
 		asyncWaveTurn: -1,
@@ -1118,20 +1147,16 @@ func (env *ExecutionEnv) newJSHostError(kind, capability, msg string, line int, 
 	return env.VM.ToValue(kind + ": " + capability + ": " + msg)
 }
 
-func opBudgetMessage(capability string, maxOps int, traces []OpTrace) string {
-	counts := map[string]int{}
-	for _, tr := range traces {
-		if tr.Capability == "" || strings.HasPrefix(tr.Error, "op budget exceeded") {
-			continue
-		}
-		counts[tr.Capability]++
-	}
+func opBudgetMessage(capability string, maxOps int, counts map[string]int) string {
 	type opCount struct {
 		cap   string
 		count int
 	}
 	ranked := make([]opCount, 0, len(counts))
 	for c, n := range counts {
+		if c == "" || n <= 0 {
+			continue
+		}
 		ranked = append(ranked, opCount{cap: c, count: n})
 	}
 	sort.Slice(ranked, func(i, j int) bool {
@@ -1182,6 +1207,10 @@ func installBootstrapWrappers(env *ExecutionEnv) error {
 		env.hostObjProto = protoVal.ToObject(vm)
 	}
 	_ = vm.GlobalObject().Delete("__ptcHostObjProto")
+	if stVal := vm.Get("__ptcTapState"); stVal != nil && !goja.IsUndefined(stVal) && !goja.IsNull(stVal) {
+		env.tapStateObj = stVal.ToObject(vm)
+	}
+	_ = vm.GlobalObject().Delete("__ptcTapState")
 	return nil
 }
 
@@ -1283,9 +1312,24 @@ var (
 			state: { load: "get", store: "set", del: "delete", remove: "delete" },
 		};
 
-		globalThis.__ptcLastMissingMethod = null;
-		globalThis.__ptcLastReceiverType = null;
-		globalThis.__ptcLastThenReceiver = null;
+		const __ptcHasOwn = typeof Object.hasOwn === "function"
+			? Object.hasOwn
+			: (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+		function __ptcSampleKeys(obj, limit) {
+			const ks = [];
+			let more = false;
+			for (const k in obj) {
+				if (!__ptcHasOwn(obj, k)) continue;
+				if (ks.length >= limit) {
+					more = true;
+					break;
+				}
+				ks.push(k);
+			}
+			ks.sort();
+			return { keys: ks, more };
+		}
 
 		function __ptcDescribeReceiver(v) {
 			if (v === null) return { kind: "null", label: "null" };
@@ -1313,8 +1357,8 @@ var (
 				const first = v[0];
 				let elem = first === null ? "null" : Array.isArray(first) ? "Array" : typeof first;
 				if (elem === "object" && first) {
-					const ks = Object.keys(first).sort();
-					elem = ks.length > 0 ? "object {" + ks.slice(0, 6).join(", ") + (ks.length > 6 ? ", ..." : "") + "}" : "object {}";
+					const sampled = __ptcSampleKeys(first, 6);
+					elem = sampled.keys.length > 0 ? "object {" + sampled.keys.join(", ") + (sampled.more ? ", ..." : "") + "}" : "object {}";
 				}
 				return { kind: "array", label: "Array (len=" + v.length + ", item: " + elem + ")" };
 			}
@@ -1337,14 +1381,23 @@ var (
 				return { kind: "bytes", label: "Buffer/Uint8Array (byteLength=" + v.byteLength + ")" };
 			}
 			if (t === "object") {
-				const ks = Object.keys(v).sort();
-				if (ks.length === 0) return { kind: "object", label: "object {}" };
-				return { kind: "object", label: "object {" + ks.slice(0, 8).join(", ") + (ks.length > 8 ? ", ..." : "") + "}" };
+				const sampled = __ptcSampleKeys(v, 8);
+				if (sampled.keys.length === 0) return { kind: "object", label: "object {}" };
+				return { kind: "object", label: "object {" + sampled.keys.join(", ") + (sampled.more ? ", ..." : "") + "}" };
 			}
 			return { kind: t, label: t };
 		}
 
+		let __ptcTapSeq = 0;
 		let __ptcInProtoTap = false;
+		const __ptcTapState = { suspendThen: false };
+		globalThis.__ptcTapState = __ptcTapState;
+		const __ptcLastThenSlot = { ref: null, seq: 0 };
+
+		Object.defineProperty(globalThis, "__ptcLastMissingMethod", { value: null, writable: true, enumerable: false, configurable: true });
+		Object.defineProperty(globalThis, "__ptcLastReceiverType", { value: null, writable: true, enumerable: false, configurable: true });
+		Object.defineProperty(globalThis, "__ptcLastThenReceiver", { value: __ptcLastThenSlot, writable: true, enumerable: false, configurable: true });
+
 		const __ptcProtoTap = new Proxy(Object.prototype, {
 			getPrototypeOf() { return Object.prototype; },
 			has(target, prop) { return Reflect.has(target, prop); },
@@ -1352,19 +1405,19 @@ var (
 				if (__ptcInProtoTap || typeof prop !== "string" || prop === "toJSON" || prop in target) {
 					return Reflect.get(target, prop, receiver);
 				}
+				if (prop === "then") {
+					if (!__ptcTapState.suspendThen) {
+						__ptcLastThenSlot.ref = receiver;
+						__ptcLastThenSlot.seq = ++__ptcTapSeq;
+					}
+					return undefined;
+				}
 				__ptcInProtoTap = true;
 				try {
 					const info = __ptcDescribeReceiver(receiver);
-					if (prop === "then") {
-						globalThis.__ptcLastThenReceiver = { kind: info.kind, label: info.label };
-					} else {
-						globalThis.__ptcLastReceiverType = { prop, kind: info.kind, label: info.label };
-					}
+					globalThis.__ptcLastReceiverType = { prop, kind: info.kind, label: info.label, seq: ++__ptcTapSeq };
 				} catch (_) {} finally {
 					__ptcInProtoTap = false;
-				}
-				if (prop === "then") {
-					return Reflect.get(target, prop, receiver);
 				}
 				return undefined;
 			}
@@ -1663,6 +1716,175 @@ func readJSStringMap(vm *goja.Runtime, name string) map[string]any {
 // method is invoked (e.g. calling `.map()` on a `string` from `git.log()`, `.endsWith()` on an `{isDir, name, size}`
 // object from `fs.list({ detail: true })`, `.split()` on an `Array`, `.filter()` on an un-awaited `Promise`,
 // `.then()` on a sync `boolean` from `fs.exists()`, or `.stdout.trim()` on `sh.exec()`).
+func readSeq(m map[string]any) int64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m["seq"].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func formatGojaObjectKeys(obj *goja.Object, limit int) string {
+	ks := obj.Keys()
+	if len(ks) == 0 {
+		return "object {}"
+	}
+	more := len(ks) > limit
+	if more {
+		ks = append([]string(nil), ks[:limit]...)
+	} else {
+		ks = append([]string(nil), ks...)
+	}
+	sort.Strings(ks)
+	if more {
+		return "object {" + strings.Join(ks, ", ") + ", ...}"
+	}
+	return "object {" + strings.Join(ks, ", ") + "}"
+}
+
+// describeGojaReceiver formats a raw goja.Value without executing any JS bytecode, so it remains safe
+// and accurate even after cancel() has triggered vm.Interrupt().
+func describeGojaReceiver(v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if _, isFn := goja.AssertFunction(v); isFn {
+			if nameVal := obj.Get("name"); nameVal != nil && !goja.IsUndefined(nameVal) && !goja.IsNull(nameVal) {
+				if name, ok := nameVal.Export().(string); ok && name != "" {
+					return "function " + name
+				}
+			}
+			return "function"
+		}
+		switch obj.ClassName() {
+		case "String":
+			s := v.String()
+			prev := s
+			if len(prev) > 40 {
+				prev = prev[:40] + "..."
+			}
+			b, _ := json.Marshal(prev)
+			return fmt.Sprintf("string (len=%d, %s)", len(s), string(b))
+		case "Number":
+			return "number (" + v.String() + ")"
+		case "Boolean":
+			return "boolean (" + v.String() + ")"
+		case "Array":
+			n := int64(0)
+			if lv := obj.Get("length"); lv != nil && !goja.IsUndefined(lv) && !goja.IsNull(lv) {
+				n = lv.ToInteger()
+			}
+			if n <= 0 {
+				return "Array (len=0)"
+			}
+			first := obj.Get("0")
+			elem := "undefined"
+			if first != nil && !goja.IsUndefined(first) {
+				if goja.IsNull(first) {
+					elem = "null"
+				} else if fObj, ok := first.(*goja.Object); ok {
+					if fObj.ClassName() == "Array" {
+						elem = "Array"
+					} else {
+						elem = formatGojaObjectKeys(fObj, 6)
+					}
+				} else {
+					switch first.Export().(type) {
+					case string:
+						elem = "string"
+					case bool:
+						elem = "boolean"
+					case int64, float64:
+						elem = "number"
+					default:
+						elem = "object"
+					}
+				}
+			}
+			return fmt.Sprintf("Array (len=%d, item: %s)", n, elem)
+		case "Promise":
+			return "Promise"
+		case "Map":
+			if sv := obj.Get("size"); sv != nil && !goja.IsUndefined(sv) {
+				return fmt.Sprintf("Map (size=%d)", sv.ToInteger())
+			}
+			return "Map"
+		case "Set":
+			if sv := obj.Get("size"); sv != nil && !goja.IsUndefined(sv) {
+				return fmt.Sprintf("Set (size=%d)", sv.ToInteger())
+			}
+			return "Set"
+		case "RegExp":
+			return "RegExp (" + v.String() + ")"
+		case "Date":
+			return "Date"
+		case "Uint8Array", "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array":
+			if bv := obj.Get("byteLength"); bv != nil && !goja.IsUndefined(bv) {
+				return fmt.Sprintf("Buffer/Uint8Array (byteLength=%d)", bv.ToInteger())
+			}
+			return "Buffer/Uint8Array"
+		default:
+			return formatGojaObjectKeys(obj, 8)
+		}
+	}
+	switch x := v.Export().(type) {
+	case string:
+		prev := x
+		if len(prev) > 40 {
+			prev = prev[:40] + "..."
+		}
+		b, _ := json.Marshal(prev)
+		return fmt.Sprintf("string (len=%d, %s)", len(x), string(b))
+	case bool:
+		return fmt.Sprintf("boolean (%t)", x)
+	case int64, float64:
+		return "number (" + v.String() + ")"
+	default:
+		if _, ok := v.(*goja.Symbol); ok {
+			return "symbol (" + v.String() + ")"
+		}
+		return v.String()
+	}
+}
+
+func readLastThenReceiver(vm *goja.Runtime) (label string, seq int64) {
+	if vm == nil {
+		return "", 0
+	}
+	_ = tryJS(vm, func() {
+		val := vm.Get("__ptcLastThenReceiver")
+		if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+			return
+		}
+		obj, ok := val.(*goja.Object)
+		if !ok {
+			return
+		}
+		sv := obj.Get("seq")
+		if sv == nil || goja.IsUndefined(sv) || goja.IsNull(sv) {
+			return
+		}
+		seq = sv.ToInteger()
+		if seq <= 0 {
+			return
+		}
+		label = describeGojaReceiver(obj.Get("ref"))
+	})
+	return label, seq
+}
+
 func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileResult) string {
 	if !strings.Contains(formattedMsg, "TypeError:") || strings.Contains(formattedMsg, "UnknownMethodError:") {
 		return formattedMsg
@@ -1676,11 +1898,12 @@ func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileR
 		)
 	}
 
+	lastRec := readJSStringMap(vm, "__ptcLastReceiverType")
 	if m := gojaCannotReadPropRegex.FindStringSubmatchIndex(formattedMsg); m != nil {
-		if rec := readJSStringMap(vm, "__ptcLastReceiverType"); rec != nil {
+		if lastRec != nil {
 			childProp := formattedMsg[m[2]:m[3]]
-			parentProp, _ := rec["prop"].(string)
-			label, _ := rec["label"].(string)
+			parentProp, _ := lastRec["prop"].(string)
+			label, _ := lastRec["label"].(string)
 			if parentProp != "" && label != "" && matchesChainedUndefinedAccess(formattedMsg, parentProp, childProp, cr) {
 				hint := fmt.Sprintf(" ('%s' is undefined on %s; check the API's return shape)", parentProp, label)
 				return formattedMsg[:m[1]] + hint + formattedMsg[m[1]:]
@@ -1689,23 +1912,35 @@ func enrichTypeHint(vm *goja.Runtime, formattedMsg string, cr *compiler.CompileR
 		return formattedMsg
 	}
 
-	if strings.Contains(formattedMsg, "TypeError: Value is not an object: undefined") && sourceLineHasThenCall(formattedMsg, cr) {
-		if rec := readJSStringMap(vm, "__ptcLastThenReceiver"); rec != nil {
-			label, _ := rec["label"].(string)
-			if label != "" {
-				header := fmt.Sprintf("TypeError: Cannot call .then() on %s — not a Promise (note: fs.exists() and state.* are synchronous)", label)
-				if nl := strings.IndexByte(formattedMsg, '\n'); nl >= 0 {
-					return header + formattedMsg[nl:]
-				}
-				return header
+	thenLabel, thenSeq := readLastThenReceiver(vm)
+	recSeq := readSeq(lastRec)
+
+	// A newer non-`then` missing-member access (e.g. `r.bogus().then(...)`) always beats an older `.then` lookup.
+	if lastRec != nil && (thenSeq == 0 || recSeq > thenSeq) {
+		prop, _ := lastRec["prop"].(string)
+		kind, _ := lastRec["kind"].(string)
+		label, _ := lastRec["label"].(string)
+		if prop != "" && label != "" && matchesReceiverErrorForProp(formattedMsg, prop, cr) {
+			detail := formatReceiverTypeDetail(prop, kind, label)
+			header := fmt.Sprintf("TypeError: Object has no member '%s' (%s)", prop, detail)
+			if nl := strings.IndexByte(formattedMsg, '\n'); nl >= 0 {
+				return header + formattedMsg[nl:]
 			}
+			return header
 		}
 	}
 
-	if m := readJSStringMap(vm, "__ptcLastReceiverType"); m != nil {
-		prop, _ := m["prop"].(string)
-		kind, _ := m["kind"].(string)
-		label, _ := m["label"].(string)
+	const notObjUndefined = "TypeError: Value is not an object: undefined"
+	if idx := strings.Index(formattedMsg, notObjUndefined); idx >= 0 && thenLabel != "" && thenSeq > recSeq && sourceLineHasThenCall(formattedMsg, cr) {
+		end := idx + len(notObjUndefined)
+		hint := fmt.Sprintf(" (if calling .then(): Cannot call .then() on %s — not a Promise; note: fs.exists() and state.* are synchronous)", thenLabel)
+		return formattedMsg[:end] + hint + formattedMsg[end:]
+	}
+
+	if lastRec != nil {
+		prop, _ := lastRec["prop"].(string)
+		kind, _ := lastRec["kind"].(string)
+		label, _ := lastRec["label"].(string)
 		if prop != "" && label != "" && matchesReceiverErrorForProp(formattedMsg, prop, cr) {
 			detail := formatReceiverTypeDetail(prop, kind, label)
 			header := fmt.Sprintf("TypeError: Object has no member '%s' (%s)", prop, detail)

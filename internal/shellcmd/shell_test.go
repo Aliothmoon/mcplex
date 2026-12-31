@@ -145,6 +145,55 @@ func TestFindWindowsPwshPrefersStandaloneOverMSIX(t *testing.T) {
 	}
 }
 
+func TestFindWindowsPwshIgnoresRelativePathAndProgramFilesEntries(t *testing.T) {
+	ws := t.TempDir()
+	t.Chdir(ws)
+
+	relToolsDir := filepath.Join(ws, "tools")
+	relProgDir := filepath.Join(ws, "relprog", "PowerShell", "7")
+	absStandaloneDir := filepath.Join(ws, "abs-pwsh")
+	absProgRoot := filepath.Join(ws, "abs-progfiles")
+	absProgPwshDir := filepath.Join(absProgRoot, "PowerShell", "7")
+	winAppsDir := filepath.Join(ws, "AppData", "Local", "Microsoft", "WindowsApps")
+
+	for _, d := range []string{relToolsDir, relProgDir, absStandaloneDir, absProgPwshDir, winAppsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dotPwsh := filepath.Join(ws, "pwsh.exe")
+	toolsPwsh := filepath.Join(relToolsDir, "pwsh.exe")
+	relProgPwsh := filepath.Join(relProgDir, "pwsh.exe")
+	absStandalonePwsh := filepath.Join(absStandaloneDir, "pwsh.exe")
+	absProgPwsh := filepath.Join(absProgPwshDir, "pwsh.exe")
+	msixStub := filepath.Join(winAppsDir, "pwsh.exe")
+	for _, f := range []string{dotPwsh, toolsPwsh, relProgPwsh, absStandalonePwsh, absProgPwsh, msixStub} {
+		if err := os.WriteFile(f, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sep := string(os.PathListSeparator)
+	relPath := strings.Join([]string{".", "tools", "." + string(os.PathSeparator) + "tools"}, sep)
+
+	// 1. Relative PATH entries (., tools, ./tools) and relative programFilesDirs must be ignored -> fallback to MSIX stub.
+	if got := findWindowsPwsh(relPath, []string{"relprog"}, msixStub); got != msixStub {
+		t.Fatalf("expected relative PATH/ProgramFiles entries to be ignored (fallback %q), got %q", msixStub, got)
+	}
+
+	// 2. Relative PATH entries before an absolute standalone dir must be skipped in favor of the absolute dir.
+	pathWithAbs := strings.Join([]string{".", "tools", absStandaloneDir}, sep)
+	if got := findWindowsPwsh(pathWithAbs, []string{"relprog"}, msixStub); got != absStandalonePwsh {
+		t.Fatalf("expected absolute standalone pwsh %q after skipping relative PATH entries, got %q", absStandalonePwsh, got)
+	}
+
+	// 3. Relative programFilesDirs entry before an absolute ProgramFiles root must be skipped.
+	if got := findWindowsPwsh(relPath, []string{"relprog", absProgRoot}, msixStub); got != absProgPwsh {
+		t.Fatalf("expected absolute ProgramFiles pwsh %q after skipping relative entries, got %q", absProgPwsh, got)
+	}
+}
+
 func TestWindowsCmdBuildCommandPreservesQuotesWithoutBackslashEscaping(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		_, _, _, err := Resolve("cmd")

@@ -3037,7 +3037,11 @@ func parseTxEditArgs(args []any) ([]FileEditSpec, error) {
 			if err != nil {
 				return nil, err
 			}
-			return []FileEditSpec{{Path: s, Workspace: firstString(m, "workspace", "ws"), Hunks: []EditHunk{h}}}, nil
+			ws := firstString(optsAt(args, 2), "workspace", "ws")
+			if ws == "" {
+				ws = firstString(m, "workspace", "ws")
+			}
+			return []FileEditSpec{{Path: s, Workspace: ws, Hunks: []EditHunk{h}}}, nil
 		}
 	}
 	specs, _, _, _, _, err := parseEditApplyArgs(args)

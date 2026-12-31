@@ -167,6 +167,18 @@ func clampUserLine(esbuildLine, numLines int) int {
 	return userLine
 }
 
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isUnescapedBackslash(line string, idx int) bool {
+	count := 0
+	for i := idx; i >= 0 && line[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
+}
+
 func isBackslashEscapeSyntaxError(msg api.Message, srcLines []string) bool {
 	if msg.Location == nil || len(srcLines) == 0 {
 		return false
@@ -178,27 +190,117 @@ func isBackslashEscapeSyntaxError(msg api.Message, srcLines []string) bool {
 	if ch == "" {
 		return false
 	}
-	line := srcLines[clampUserLine(msg.Location.Line, len(srcLines))-1]
-	colEnd := msg.Location.Column + len(ch)
-	if colEnd <= 0 || colEnd > len(line) {
-		colEnd = len(line)
+	userLine := msg.Location.Line - wrapperPrefixLines
+	if userLine < 1 || userLine > len(srcLines) {
+		return false
 	}
-	prefix := line[:colEnd]
-	return strings.Contains(prefix, `\u`) || strings.Contains(prefix, `\x`)
+	line := srcLines[userLine-1]
+	col := msg.Location.Column
+	if col < 0 || col > len(line) {
+		return false
+	}
+	hexStart := col
+	for hexStart > 0 && isHexByte(line[hexStart-1]) && col-hexStart < 12 {
+		hexStart--
+	}
+	hexLen := col - hexStart
+	if hexStart >= 2 && line[hexStart-2] == '\\' && isUnescapedBackslash(line, hexStart-2) {
+		switch line[hexStart-1] {
+		case 'x':
+			return hexLen <= 1
+		case 'u':
+			return hexLen <= 3
+		}
+	}
+	if hexStart >= 3 && line[hexStart-3] == '\\' && line[hexStart-2] == 'u' && line[hexStart-1] == '{' && isUnescapedBackslash(line, hexStart-3) {
+		return true
+	}
+	return false
 }
 
-func countUnescapedBackticks(s string) int {
+type backtickScanState struct {
+	inTemplate     bool
+	inBlockComment bool
+	exprBraces     []int
+}
+
+func (st *backtickScanState) scanLine(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' {
-			i++
+		if st.inBlockComment {
+			if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+				st.inBlockComment = false
+				i++
+			}
 			continue
+		}
+		if st.inTemplate {
+			if s[i] == '\\' {
+				i++
+				continue
+			}
+			if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+				st.exprBraces = append(st.exprBraces, 0)
+				st.inTemplate = false
+				i++
+				continue
+			}
+			if s[i] == '`' {
+				n++
+				st.inTemplate = false
+			}
+			continue
+		}
+		if s[i] == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				break
+			}
+			if s[i+1] == '*' {
+				st.inBlockComment = true
+				i++
+				continue
+			}
+		}
+		if s[i] == '\'' || s[i] == '"' {
+			q := s[i]
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+			}
+			continue
+		}
+		if len(st.exprBraces) > 0 {
+			if s[i] == '{' {
+				st.exprBraces[len(st.exprBraces)-1]++
+				continue
+			}
+			if s[i] == '}' {
+				top := len(st.exprBraces) - 1
+				if st.exprBraces[top] == 0 {
+					st.exprBraces = st.exprBraces[:top]
+					st.inTemplate = true
+				} else {
+					st.exprBraces[top]--
+				}
+				continue
+			}
 		}
 		if s[i] == '`' {
 			n++
+			st.inTemplate = true
 		}
 	}
 	return n
+}
+
+func countUnescapedBackticks(s string) int {
+	var st backtickScanState
+	return st.scanLine(s)
 }
 
 func hasUnescapedBacktickContext(msg api.Message, srcLines []string) bool {
@@ -206,17 +308,21 @@ func hasUnescapedBacktickContext(msg api.Message, srcLines []string) bool {
 		return false
 	}
 	lineIdx := clampUserLine(msg.Location.Line, len(srcLines)) - 1
-	if countUnescapedBackticks(srcLines[lineIdx]) > 0 {
-		return true
-	}
+	var st backtickScanState
 	beforeCount := 0
 	totalCount := 0
+	lineCount := 0
 	for i, l := range srcLines {
-		c := countUnescapedBackticks(l)
+		c := st.scanLine(l)
 		totalCount += c
 		if i < lineIdx {
 			beforeCount += c
+		} else if i == lineIdx {
+			lineCount = c
 		}
+	}
+	if lineCount > 0 {
+		return true
 	}
 	return beforeCount > 0 && totalCount%2 == 1
 }

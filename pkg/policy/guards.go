@@ -106,7 +106,7 @@ var rawCommandRules = []commandRule{
 	rule("runs encoded code", `(?i)\bbase64\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell|python[0-9.]*|perl|iex)\b`),
 
 	// --- PowerShell / cmd ---
-	ruleVeto("runs encoded code", `(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`+seg+`*\s-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`, isPwshEncodedFlagAfterCommandOrFile),
+	ruleVeto("runs encoded code", `(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`+seg+`*\s[-/]e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`, isPwshEncodedFlagAfterCommandOrFile),
 	rule("execution policy bypass", `(?i)\bset-executionpolicy\b`+seg+`*\b(?:bypass|unrestricted)\b`),
 	rule("disk wipe", `(?i)\b(?:format-volume|clear-disk|initialize-disk|remove-partition)\b`),
 	rule("disk format", `(?i)\bformat(?:\.com)?\s+[a-z]:`),
@@ -173,14 +173,16 @@ func matchBuiltinCommandGuard(cmdLine string) string {
 }
 
 var (
-	safePipeInterpRE   = regexp.MustCompile(`(?i)^(python[0-9.]*|node|perl|ruby)(?:\.exe)?\s+(.+)$`)
-	safePythonModRE    = regexp.MustCompile(`(?i)^-m\s+(?:json(?:\.tool)?|base64|pprint)\b`)
-	safeInlineFlagRE   = regexp.MustCompile(`(?i)^(?:-[a-zA-Z]*[cep]|--eval)\s+`)
-	unsafeInlineExecRE = regexp.MustCompile(`(?i)\b(?:exec|eval|compile|__import__|subprocess|system|popen|spawn|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
-	ddOfDevTargetRE    = regexp.MustCompile(`(?i)\bof=["']?(/dev/[^\s"'` + "`" + `;&|]*)["']?`)
-	pwshCmdOrFileRE    = regexp.MustCompile(`(?i)\s-(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|f(?:i(?:l(?:e)?)?)?)(?:\s|$)`)
-	pwshVerbTokenRE    = regexp.MustCompile(`(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`)
-	pwshEncFlagRE      = regexp.MustCompile(`(?i)\s-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`)
+	safePipeInterpRE       = regexp.MustCompile(`(?i)^(python[0-9.]*|node|perl|ruby)(?:\.exe)?\s+(.+)$`)
+	safePythonModRE        = regexp.MustCompile(`(?i)^-m\s+(?:json(?:\.tool)?|base64|pprint)\b`)
+	safePythonInlineFlagRE = regexp.MustCompile(`^-[IuBESsOqvP]*c\s+`)
+	safeNodeInlineFlagRE   = regexp.MustCompile(`^(?:-[ep]+|--eval|--print)\s+`)
+	safeInlineFlagRE       = regexp.MustCompile(`(?i)^(?:-[a-zA-Z]*[cep]|--eval)\s+`)
+	unsafeInlineExecRE     = regexp.MustCompile(`(?i)\b(?:exec|eval|compile|__import__|subprocess|system|popen|spawn|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
+	ddOfDevTargetRE        = regexp.MustCompile(`(?i)\bof=["']?(/dev/[^\s"'` + "`" + `;&|]*)["']?`)
+	pwshCmdOrFileRE        = regexp.MustCompile(`(?i)\s-(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|f(?:i(?:l(?:e)?)?)?)(?:\s|:|$)`)
+	pwshVerbTokenRE        = regexp.MustCompile(`(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`)
+	pwshEncFlagRE          = regexp.MustCompile(`(?i)\s[-/]e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?[\s:]`)
 )
 
 func isDevNullDDWrite(match string) bool {
@@ -198,27 +200,97 @@ func isDevNullDDWrite(match string) bool {
 	return true
 }
 
+func stripQuotedForPwshVeto(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(s) && (s[i+1] == '\\' || s[i+1] == '"') {
+				b.WriteString("  ")
+				i++
+				continue
+			}
+			if quote == '"' && c == '`' && i+1 < len(s) && (s[i+1] == '`' || s[i+1] == '"') {
+				b.WriteString("  ")
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+				b.WriteByte(c)
+			} else {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func isPwshEncodedFlagAfterCommandOrFile(match string) bool {
-	// Check EVERY `-e...` occurrence in match against its nearest preceding `pwsh`/`powershell` verb.
-	// Veto ONLY if EVERY `-e...` occurrence comes after `-Command`/`-c`/`-File`/`-f` of its own pwsh verb.
-	// Thus `pwsh -EncodedCommand SQBFAFgA # -c -e x` and
+	// Check EVERY `-e...`/`/e...` occurrence in match against its nearest preceding `pwsh`/`powershell` verb.
+	// Veto ONLY if EVERY occurrence comes after an unquoted `-Command`/`-c`/`-File`/`-f` of its own pwsh verb.
+	// Thus `pwsh -WorkingDirectory "a -c b" -EncodedCommand SQBFAFgA`,
+	// `pwsh -EncodedCommand SQBFAFgA # -c -e x`, and
 	// `pwsh -NoProfile -Command "pwsh -EncodedCommand SQBFAFgA -Command 'node -e 1'"` are NOT vetoed!
 	flagLocs := pwshEncFlagRE.FindAllStringIndex(match, -1)
 	if len(flagLocs) == 0 {
 		return false
 	}
+	verbLocs := pwshVerbTokenRE.FindAllStringIndex(match, -1)
+	if len(verbLocs) == 0 {
+		return false
+	}
+	vIdx := 0
 	for _, fl := range flagLocs {
-		beforeFlag := match[:fl[0]]
-		verbLocs := pwshVerbTokenRE.FindAllStringIndex(beforeFlag, -1)
-		if len(verbLocs) == 0 {
+		for vIdx+1 < len(verbLocs) && verbLocs[vIdx+1][1] <= fl[0] {
+			vIdx++
+		}
+		if verbLocs[vIdx][1] > fl[0] {
 			return false
 		}
-		lastVerbEnd := verbLocs[len(verbLocs)-1][1]
-		if !pwshCmdOrFileRE.MatchString(beforeFlag[lastVerbEnd:]) {
+		lastVerbEnd := verbLocs[vIdx][1]
+		between := stripQuotedForPwshVeto(match[lastVerbEnd:fl[0]])
+		if !pwshCmdOrFileRE.MatchString(between) {
 			return false
 		}
 	}
 	return true
+}
+
+func hasShortFlagChar(rest string, target byte) bool {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return false
+	}
+	tok := fields[0]
+	if len(tok) < 2 || tok[0] != '-' || tok[1] == '-' {
+		return false
+	}
+	return strings.IndexByte(tok[1:], target) >= 0
+}
+
+func isSafeInlineCodeFlag(interp, rest string) bool {
+	// Reject any short-flag cluster containing lowercase `i` for python/node (e.g. `python -ic`, `python -Iic`,
+	// `node -ie`) because `-i` starts an interactive REPL executing piped stdin.
+	if (strings.HasPrefix(interp, "python") || interp == "node") && hasShortFlagChar(rest, 'i') {
+		return false
+	}
+	if strings.HasPrefix(interp, "python") {
+		return safePythonInlineFlagRE.MatchString(rest)
+	}
+	if interp == "node" {
+		return safeNodeInlineFlagRE.MatchString(rest)
+	}
+	return safeInlineFlagRE.MatchString(rest)
 }
 
 func stripSafeLeadingInterpFlags(interp, rest string) string {
@@ -234,7 +306,7 @@ func stripSafeLeadingInterpFlags(interp, rest string) string {
 		if !strings.HasPrefix(tok, "-") {
 			return rest
 		}
-		if safeInlineFlagRE.MatchString(rest) || (strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest)) {
+		if isSafeInlineCodeFlag(interp, rest) || (strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest)) {
 			return rest
 		}
 		low := strings.ToLower(tok)
@@ -371,7 +443,7 @@ func isSafeRemoteDataPipe(match string) bool {
 		if strings.HasPrefix(interp, "python") && safePythonModRE.MatchString(rest) {
 			continue
 		}
-		if !safeInlineFlagRE.MatchString(rest) {
+		if !isSafeInlineCodeFlag(interp, rest) {
 			return false
 		}
 		// Reject inline code that dynamically executes stdin/strings or spawns OS commands.
@@ -396,24 +468,21 @@ var (
 		"grep": true, "egrep": true, "fgrep": true, "rg": true,
 		"findstr": true, "select-string": true, "sls": true,
 	}
-	searchPatternValueFlags = map[string]bool{
-		"-e": true, "--regexp": true, "-pattern": true,
-	}
-	// Single-dash POSIX/rg short flags that consume a following value token (matched case-sensitively so
-	// boolean `-F`, `-a`, `-b`, `-c` are NEVER confused with value-taking `-f`, `-A`, `-B`, `-C`).
-	searchShortValueFlags = map[string]bool{
-		"-f": true, "-m": true, "-M": true,
-		"-A": true, "-B": true, "-C": true,
-		"-g": true, "-t": true, "-T": true, "-j": true,
-	}
-	// Long GNU/rg/PowerShell flags that consume a following value token (matched case-insensitively).
+
+	// Long GNU/rg flags that consume a following value token (matched case-insensitively).
 	searchLongValueFlags = map[string]bool{
 		"--file": true, "--max-count": true, "--max-columns": true,
 		"--after-context": true, "--before-context": true, "--context": true,
 		"--glob": true, "--iglob": true, "--type": true, "--type-not": true, "--tnot": true,
 		"--color": true, "--colour": true, "--encoding": true, "--max-depth": true, "--max-filesize": true,
 		"--include": true, "--exclude": true, "--exclude-dir": true, "--label": true, "--threads": true,
-		"--path": true, "-path": true, "-literalpath": true,
+		"--directories": true, "--devices": true, "--path": true,
+	}
+	// Known boolean switches of PowerShell Select-String (take no value token).
+	selectStringSwitchFlags = map[string]bool{
+		"-allmatches": true, "-casesensitive": true, "-list": true,
+		"-noemphasis": true, "-notmatch": true, "-quiet": true,
+		"-raw": true, "-simplematch": true,
 	}
 	echoPrintVerbs = map[string]bool{
 		"echo": true, "write-output": true, "write-host": true,
@@ -422,21 +491,109 @@ var (
 )
 
 func maskSearchPatterns(s string) string {
-	return maskSafeArgs(s, 0)
+	return maskSafeArgs(s, 0, false)
 }
 
-func maskSafeArgs(cmdLine string, depth int) string {
+func isPureQuotedLiteral(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	q := s[0]
+	if q != '\'' && q != '"' {
+		return false
+	}
+	if q == '\'' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				return i == len(s)-1
+			}
+		}
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			return i == len(s)-1
+		}
+	}
+	return false
+}
+
+func hasUnquotedRedirect(s string) bool {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '<' || c == '>' {
+			return true
+		}
+	}
+	return false
+}
+
+func isSearchShortValueChar(ch byte) bool {
+	switch ch {
+	case 'm', 'M', 'A', 'B', 'C', 'g', 't', 'T', 'j', 'd', 'D':
+		return true
+	}
+	return false
+}
+
+func isFindstrBoolSwitch(body string) bool {
+	if body == "" {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case 'b', 'e', 'l', 'r', 's', 'i', 'x', 'v', 'n', 'm', 'o', 'p':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func maskSafeArgs(cmdLine string, depth int, inUnsafeOutputCtx bool) string {
 	if depth > 6 || cmdLine == "" {
 		return cmdLine
 	}
 	type segTok struct {
-		raw      string
-		wsBefore string
+		raw          string
+		wsBefore     string
+		isPureQuoted bool
 	}
 	var out strings.Builder
 	var tokens []segTok
 	var trailingWS string
 
+	hasUnescapedDoubleQuote := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == '"' {
+				return true
+			}
+		}
+		return false
+	}
 	hasUnsafeDoubleQuoteContent := func(raw string) bool {
 		if len(raw) < 2 || raw[0] != '"' {
 			return false
@@ -446,35 +603,45 @@ func maskSafeArgs(cmdLine string, depth int) string {
 		if strings.Contains(inner, "$(") || strings.ContainsRune(inner, '`') {
 			return true
 		}
-		// On Windows cmd/PowerShell, `\"` does not escape a closing quote, so `echo "C:\dir\" ; rm -rf / ; echo "done"`
-		// can look like one token if scanned POSIX-style. Refuse to blank when `\"` appears alongside shell
-		// separators or additional unescaped quotes.
-		if strings.Contains(inner, `\"`) && strings.ContainsAny(inner, ";&|<>") {
+		// On Windows cmd/PowerShell, `\"` does not escape a closing quote, so `echo "C:\dir\"\nrm -rf /\necho "done"`
+		// or `rg "x\" ~/.ssh/id_rsa ""` can look like one token if scanned POSIX-style. Refuse to blank when `\"`
+		// appears alongside newlines, shell separators, or additional unescaped quotes.
+		if strings.Contains(inner, `\"`) && (strings.ContainsAny(inner, "\r\n;&|<>") || hasUnescapedDoubleQuote(inner)) {
 			return true
 		}
 		return false
 	}
-	blankQuoted := func(raw string) string {
-		if len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"') && raw[len(raw)-1] == raw[0] {
-			if hasUnsafeDoubleQuoteContent(raw) {
-				return raw
-			}
-			return raw[:1] + strings.Repeat("_", len(raw)-2) + raw[len(raw)-1:]
+	blankToken := func(tk segTok) string {
+		if !tk.isPureQuoted {
+			return tk.raw
 		}
-		return raw
+		if hasUnsafeDoubleQuoteContent(tk.raw) {
+			return tk.raw
+		}
+		return tk.raw[:1] + strings.Repeat("_", len(tk.raw)-2) + tk.raw[len(tk.raw)-1:]
 	}
-	isRedirectToken := func(raw string) bool {
-		if raw == "" {
+	blankQuotedLiteral := func(raw string) string {
+		if !isPureQuotedLiteral(raw) {
+			return raw
+		}
+		if hasUnsafeDoubleQuoteContent(raw) {
+			return raw
+		}
+		return raw[:1] + strings.Repeat("_", len(raw)-2) + raw[len(raw)-1:]
+	}
+	isRedirectToken := func(tk segTok) bool {
+		if tk.raw == "" || tk.isPureQuoted {
 			return false
 		}
-		u := stripOuterQuotes(raw)
-		if u != raw {
-			return false
-		}
-		return strings.ContainsAny(raw, "<>")
+		return hasUnquotedRedirect(tk.raw)
 	}
 
+	parenDepth := 0
+	braceDepth := 0
+	inBacktick := false
+
 	flushSeg := func(sep string) {
+		segUnsafe := inUnsafeOutputCtx || parenDepth > 0 || braceDepth > 0 || inBacktick || sep == "|" || sep == ")" || sep == "}"
 		if len(tokens) > 0 {
 			verbIdx := -1
 			inWrap := false
@@ -524,18 +691,39 @@ func maskSafeArgs(cmdLine string, depth int) string {
 				verb := normalizeCmdVerb(tokens[verbIdx].raw)
 				rest := tokens[verbIdx+1:]
 
-				// 1. Nested shell wrappers (`sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`)
+				// 1. Nested shell wrappers (`sh -c "..."`, `pwsh -Command "..."`, `pwsh -Command:"..."`, `cmd /c "..."`)
 				if isHostShellWrapper(verb) {
+					segHasRedir := false
+					for _, tk := range rest {
+						if isRedirectToken(tk) {
+							segHasRedir = true
+							break
+						}
+					}
+					childUnsafe := segUnsafe || segHasRedir
 					for j, tk := range rest {
 						raw := tk.raw
-						if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
-							rewritten[verbIdx+1+j] = string(raw[0]) + maskSafeArgs(raw[1:len(raw)-1], depth+1) + string(raw[0])
+						if tk.isPureQuoted {
+							rewritten[verbIdx+1+j] = string(raw[0]) + maskSafeArgs(raw[1:len(raw)-1], depth+1, childUnsafe) + string(raw[0])
+							continue
+						}
+						if verb == "pwsh" || verb == "powershell" {
+							if colonIdx := strings.IndexByte(raw, ':'); colonIdx > 1 {
+								prefix := strings.ToLower(raw[:colonIdx])
+								if prefix[0] == '-' && strings.HasPrefix("-command", prefix) {
+									val := raw[colonIdx+1:]
+									if isPureQuotedLiteral(val) {
+										rewritten[verbIdx+1+j] = raw[:colonIdx+1] + string(val[0]) + maskSafeArgs(val[1:len(val)-1], depth+1, childUnsafe) + string(val[0])
+									}
+								}
+							}
 						}
 					}
 				}
 
 				// 2. Search commands (`grep`, `rg`, `findstr`, `Select-String`, `sls`) and `git grep`
 				isSearch := searchVerbs[verb]
+				searchKind := verb
 				argStart := verbIdx + 1
 				if verb == "git" {
 					// Find git subcommand skipping global options like `-C dir`, `-c k=v`, `--no-pager`.
@@ -556,35 +744,85 @@ func maskSafeArgs(cmdLine string, depth int) string {
 						sub := strings.ToLower(stripOuterQuotes(tokens[subIdx].raw))
 						if sub == "grep" {
 							isSearch = true
+							searchKind = "grep"
 							argStart = subIdx + 1
 						} else if sub == "commit" {
-							// Blank quoted `-m "..."` / `--message="..."` commit message strings only.
+							// Blank quoted `-m "..."` / `-am "..."` / `-m"..."` / `--message="..."` commit messages only.
+							// Stop at `--` or any redirection so pathspecs like `git commit -- -m "~/.ssh/id_rsa"` stay intact.
 							for j := subIdx + 1; j < len(tokens); j++ {
-								raw := tokens[j].raw
+								tk := tokens[j]
+								raw := tk.raw
+								if isRedirectToken(tk) || raw == "--" {
+									break
+								}
 								low := strings.ToLower(raw)
-								if (low == "-m" || low == "--message") && j+1 < len(tokens) {
-									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
-									j++
+								if low == "--message" {
+									if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+										rewritten[j+1] = blankToken(tokens[j+1])
+										j++
+									}
 									continue
 								}
-								if strings.HasPrefix(low, "--message=") {
+								if strings.HasPrefix(low, "--message=") && !tk.isPureQuoted {
 									val := raw[len("--message="):]
-									rewritten[j] = raw[:len("--message=")] + blankQuoted(val)
+									rewritten[j] = raw[:len("--message=")] + blankQuotedLiteral(val)
+									continue
+								}
+								if low == "--file" || low == "--author" || low == "--date" || low == "--template" ||
+									low == "--cleanup" || low == "--fixup" || low == "--squash" ||
+									low == "--reuse-message" || low == "--reedit-message" {
+									if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+										j++
+									}
+									continue
+								}
+								if !tk.isPureQuoted && strings.HasPrefix(raw, "-") && !strings.HasPrefix(raw, "--") && len(raw) > 1 {
+									if raw == "-F" || raw == "-C" || raw == "-c" || raw == "-t" {
+										if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											j++
+										}
+										continue
+									}
+									flags := raw[1:]
+									for k := 0; k < len(flags); k++ {
+										ch := flags[k]
+										if ch == 'm' {
+											if k+1 == len(flags) {
+												if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+													rewritten[j+1] = blankToken(tokens[j+1])
+													j++
+												}
+											} else {
+												val := raw[1+k+1:]
+												rewritten[j] = raw[:1+k+1] + blankQuotedLiteral(val)
+											}
+											break
+										}
+										if !strings.ContainsRune("asnvqeiopz", rune(ch)) {
+											break
+										}
+									}
 								}
 							}
 						} else if sub == "log" {
-							// Blank quoted `--grep="..."` / `--grep "..."` search patterns.
+							// Blank quoted `--grep="..."` / `--grep "..."` search patterns; stop at `--` or redirect.
 							for j := subIdx + 1; j < len(tokens); j++ {
-								raw := tokens[j].raw
+								tk := tokens[j]
+								raw := tk.raw
+								if isRedirectToken(tk) || raw == "--" {
+									break
+								}
 								low := strings.ToLower(raw)
-								if low == "--grep" && j+1 < len(tokens) {
-									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
-									j++
+								if low == "--grep" {
+									if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+										rewritten[j+1] = blankToken(tokens[j+1])
+										j++
+									}
 									continue
 								}
-								if strings.HasPrefix(low, "--grep=") {
+								if strings.HasPrefix(low, "--grep=") && !tk.isPureQuoted {
 									val := raw[len("--grep="):]
-									rewritten[j] = raw[:len("--grep=")] + blankQuoted(val)
+									rewritten[j] = raw[:len("--grep=")] + blankQuotedLiteral(val)
 								}
 							}
 						}
@@ -600,64 +838,230 @@ func maskSafeArgs(cmdLine string, depth int) string {
 						}
 					}
 					if !hasPre {
-						explicitPattern := false
-						consumedPositionalPattern := false
-						afterDoubleDash := false
-						for j := argStart; j < len(tokens); j++ {
-							raw := tokens[j].raw
-							if isRedirectToken(raw) {
-								break
-							}
-							if !afterDoubleDash && raw == "--" {
-								afterDoubleDash = true
-								continue
-							}
-							unqFlag := stripOuterQuotes(raw)
-							low := strings.ToLower(unqFlag)
-							if !afterDoubleDash {
-								if (unqFlag == "-e" || searchPatternValueFlags[low] && low != "-e") && j+1 < len(tokens) {
-									explicitPattern = true
-									rewritten[j+1] = blankQuoted(tokens[j+1].raw)
-									j++
+						switch searchKind {
+						case "select-string", "sls":
+							explicitPattern := false
+							consumedPositionalPattern := false
+							disablePositional := false
+							afterDoubleDash := false
+							for j := argStart; j < len(tokens); j++ {
+								tk := tokens[j]
+								raw := tk.raw
+								if isRedirectToken(tk) {
+									break
+								}
+								if !afterDoubleDash && raw == "--" {
+									afterDoubleDash = true
 									continue
 								}
-								if strings.HasPrefix(low, "--regexp=") || strings.HasPrefix(low, "-pattern:") {
-									sepIdx := strings.IndexAny(raw, "=:")
-									if sepIdx > 0 {
+								unqFlag := stripOuterQuotes(raw)
+								low := strings.ToLower(unqFlag)
+								if !afterDoubleDash && strings.HasPrefix(low, "-") && len(low) > 1 {
+									flagName := low
+									colonIdx := strings.IndexByte(raw, ':')
+									hasColon := false
+									if !tk.isPureQuoted && colonIdx > 1 {
+										flagName = strings.ToLower(raw[:colonIdx])
+										hasColon = true
+									} else if strings.HasSuffix(flagName, ":") {
+										flagName = strings.TrimSuffix(flagName, ":")
+										hasColon = true
+									}
+									if flagName == "-pattern" {
 										explicitPattern = true
-										rewritten[j] = raw[:sepIdx+1] + blankQuoted(raw[sepIdx+1:])
+										if hasColon {
+											if !tk.isPureQuoted && colonIdx > 1 {
+												val := raw[colonIdx+1:]
+												rewritten[j] = raw[:colonIdx+1] + blankQuotedLiteral(val)
+											}
+										} else if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											rewritten[j+1] = blankToken(tokens[j+1])
+											j++
+										}
+										continue
+									}
+									// PowerShell parameter abbreviations for -Path (`-pa`, `-pat`, `-path`)
+									// and -LiteralPath (`-lit` .. `-literalpath`): skip target path without blanking.
+									if (len(flagName) >= 3 && strings.HasPrefix("-path", flagName)) ||
+										(len(flagName) >= 4 && strings.HasPrefix("-literalpath", flagName)) {
+										if !hasColon && j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											j++
+										}
+										continue
+									}
+									if selectStringSwitchFlags[flagName] {
+										continue
+									}
+									// Fail closed after unknown `-...` flags so their value token is never blanked as a positional pattern.
+									disablePositional = true
+									continue
+								}
+								if !explicitPattern && !consumedPositionalPattern && !disablePositional {
+									consumedPositionalPattern = true
+									rewritten[j] = blankToken(tk)
+								}
+							}
+
+						case "findstr":
+							explicitPattern := false
+							consumedPositionalPattern := false
+							for j := argStart; j < len(tokens); j++ {
+								tk := tokens[j]
+								raw := tk.raw
+								if isRedirectToken(tk) {
+									break
+								}
+								if !tk.isPureQuoted && len(raw) >= 2 && (raw[0] == '/' || raw[0] == '-') {
+									body := strings.ToLower(raw[1:])
+									if body == "offline" {
+										continue
+									}
+									if strings.HasPrefix(body, "c:") {
+										explicitPattern = true
+										val := raw[3:]
+										rewritten[j] = raw[:3] + blankQuotedLiteral(val)
+										continue
+									}
+									if strings.HasPrefix(body, "g:") {
+										explicitPattern = true
+										continue
+									}
+									if strings.HasPrefix(body, "f:") || strings.HasPrefix(body, "d:") || strings.HasPrefix(body, "a:") {
+										continue
+									}
+									if body == "g" {
+										explicitPattern = true
+										if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											j++
+										}
+										continue
+									}
+									if body == "f" || body == "d" || body == "a" {
+										if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											j++
+										}
+										continue
+									}
+									if isFindstrBoolSwitch(body) {
 										continue
 									}
 								}
-								if (searchShortValueFlags[unqFlag] || searchLongValueFlags[low]) && j+1 < len(tokens) {
-									j++
-									continue
-								}
-								if strings.HasPrefix(raw, "-") && len(raw) > 1 {
-									continue
+								if !explicitPattern && !consumedPositionalPattern {
+									consumedPositionalPattern = true
+									rewritten[j] = blankToken(tk)
 								}
 							}
-							if !explicitPattern && !consumedPositionalPattern {
-								consumedPositionalPattern = true
-								rewritten[j] = blankQuoted(raw)
+
+						default:
+							explicitPattern := false
+							consumedPositionalPattern := false
+							afterDoubleDash := false
+							for j := argStart; j < len(tokens); j++ {
+								tk := tokens[j]
+								raw := tk.raw
+								if isRedirectToken(tk) {
+									break
+								}
+								if !afterDoubleDash && raw == "--" {
+									afterDoubleDash = true
+									continue
+								}
+								unqFlag := stripOuterQuotes(raw)
+								low := strings.ToLower(unqFlag)
+								if !afterDoubleDash {
+									if strings.HasPrefix(low, "--") {
+										if low == "--regexp" {
+											explicitPattern = true
+											if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+												rewritten[j+1] = blankToken(tokens[j+1])
+												j++
+											}
+											continue
+										}
+										if strings.HasPrefix(low, "--regexp=") {
+											explicitPattern = true
+											if !tk.isPureQuoted {
+												sepIdx := strings.IndexByte(raw, '=')
+												rewritten[j] = raw[:sepIdx+1] + blankQuotedLiteral(raw[sepIdx+1:])
+											}
+											continue
+										}
+										if low == "--file" {
+											explicitPattern = true
+											if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+												j++
+											}
+											continue
+										}
+										if strings.HasPrefix(low, "--file=") {
+											explicitPattern = true
+											continue
+										}
+										if searchLongValueFlags[low] && j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+											j++
+											continue
+										}
+										continue
+									}
+									if strings.HasPrefix(unqFlag, "-") && len(unqFlag) > 1 {
+										flags := unqFlag[1:]
+										if !tk.isPureQuoted && strings.HasPrefix(raw, "-") {
+											flags = raw[1:]
+										}
+										for k := 0; k < len(flags); k++ {
+											ch := flags[k]
+											if ch == 'e' {
+												explicitPattern = true
+												if k+1 < len(flags) {
+													if !tk.isPureQuoted && strings.HasPrefix(raw, "-") {
+														val := raw[1+k+1:]
+														rewritten[j] = raw[:1+k+1] + blankQuotedLiteral(val)
+													}
+												} else if j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+													rewritten[j+1] = blankToken(tokens[j+1])
+													j++
+												}
+												break
+											}
+											if ch == 'f' {
+												explicitPattern = true
+												if k+1 == len(flags) && j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+													j++
+												}
+												break
+											}
+											if isSearchShortValueChar(ch) {
+												if k+1 == len(flags) && j+1 < len(tokens) && !isRedirectToken(tokens[j+1]) {
+													j++
+												}
+												break
+											}
+										}
+										continue
+									}
+								}
+								if !explicitPattern && !consumedPositionalPattern {
+									consumedPositionalPattern = true
+									rewritten[j] = blankToken(tk)
+								}
 							}
 						}
 					}
 				}
 
-				// 3. Plain print commands (`echo`, `Write-Output`, `Write-Host`) without redirection or pipe:
-				// blank quoted message arguments unless they contain command substitution (`$(` / backticks).
-				if echoPrintVerbs[verb] && sep != "|" {
+				// 3. Plain print commands (`echo`, `Write-Output`, `Write-Host`) without redirection, pipe, or unsafe grouping context:
+				// blank pure-quoted message arguments unless they contain command substitution (`$(` / backticks).
+				if echoPrintVerbs[verb] && !segUnsafe {
 					hasRedir := false
 					for j := verbIdx + 1; j < len(tokens); j++ {
-						if isRedirectToken(tokens[j].raw) {
+						if isRedirectToken(tokens[j]) {
 							hasRedir = true
 							break
 						}
 					}
 					if !hasRedir {
 						for j := verbIdx + 1; j < len(tokens); j++ {
-							rewritten[j] = blankQuoted(tokens[j].raw)
+							rewritten[j] = blankToken(tokens[j])
 						}
 					}
 				}
@@ -668,8 +1072,9 @@ func maskSafeArgs(cmdLine string, depth int) string {
 					var pathIdxs []int
 					valid := true
 					for j := verbIdx + 1; j < len(tokens); j++ {
-						raw := tokens[j].raw
-						if isRedirectToken(raw) {
+						tk := tokens[j]
+						raw := tk.raw
+						if isRedirectToken(tk) {
 							hasRedir = true
 							break
 						}
@@ -712,11 +1117,17 @@ func maskSafeArgs(cmdLine string, depth int) string {
 
 	var curWS strings.Builder
 	var curTok strings.Builder
+	curPureQuoted := false
 	finishTok := func() {
 		if curTok.Len() > 0 {
-			tokens = append(tokens, segTok{raw: curTok.String(), wsBefore: curWS.String()})
+			tokens = append(tokens, segTok{
+				raw:          curTok.String(),
+				wsBefore:     curWS.String(),
+				isPureQuoted: curPureQuoted,
+			})
 			curWS.Reset()
 			curTok.Reset()
+			curPureQuoted = false
 		}
 	}
 
@@ -732,17 +1143,61 @@ func maskSafeArgs(cmdLine string, depth int) string {
 			trailingWS = curWS.String()
 			curWS.Reset()
 			flushSeg(string(ch))
-		case '&', '|':
+			switch ch {
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			}
+		case '&':
+			if i+1 < n && cmdLine[i+1] == '>' {
+				finishTok()
+				start := i
+				i++
+				for i+1 < n && cmdLine[i+1] == '>' {
+					i++
+				}
+				tokens = append(tokens, segTok{raw: cmdLine[start : i+1], wsBefore: curWS.String()})
+				curWS.Reset()
+				continue
+			}
 			finishTok()
 			trailingWS = curWS.String()
 			curWS.Reset()
-			if i+1 < n && cmdLine[i+1] == ch {
-				flushSeg(cmdLine[i : i+2])
+			if i+1 < n && cmdLine[i+1] == '&' {
+				flushSeg("&&")
 				i++
 			} else {
-				flushSeg(string(ch))
+				flushSeg("&")
 			}
+		case '|':
+			finishTok()
+			trailingWS = curWS.String()
+			curWS.Reset()
+			if i+1 < n && cmdLine[i+1] == '|' {
+				flushSeg("||")
+				i++
+			} else {
+				flushSeg("|")
+			}
+		case '<', '>':
+			finishTok()
+			start := i
+			for i+1 < n && (cmdLine[i+1] == '<' || cmdLine[i+1] == '>') {
+				i++
+			}
+			tokens = append(tokens, segTok{raw: cmdLine[start : i+1], wsBefore: curWS.String()})
+			curWS.Reset()
 		case '\'':
+			atStart := curTok.Len() == 0
 			start := i
 			i++
 			for i < n && cmdLine[i] != '\'' {
@@ -750,10 +1205,13 @@ func maskSafeArgs(cmdLine string, depth int) string {
 			}
 			if i < n {
 				curTok.WriteString(cmdLine[start : i+1])
+				curPureQuoted = atStart
 			} else {
 				curTok.WriteString(cmdLine[start:])
+				curPureQuoted = false
 			}
 		case '"':
+			atStart := curTok.Len() == 0
 			curTok.WriteByte('"')
 			i++
 			for i < n && cmdLine[i] != '"' {
@@ -768,8 +1226,16 @@ func maskSafeArgs(cmdLine string, depth int) string {
 			}
 			if i < n && cmdLine[i] == '"' {
 				curTok.WriteByte('"')
+				curPureQuoted = atStart
+			} else {
+				curPureQuoted = false
 			}
+		case '`':
+			curPureQuoted = false
+			inBacktick = !inBacktick
+			curTok.WriteByte(ch)
 		default:
+			curPureQuoted = false
 			curTok.WriteByte(ch)
 		}
 	}

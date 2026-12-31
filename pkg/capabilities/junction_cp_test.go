@@ -115,6 +115,39 @@ await fs.cp("@alpha/aSrc", "dstFromAliasWithWsOpt", { workspace: "beta", recursi
 	if err != nil || len(ol4.Symbols) == 0 || ol4.Symbols[0].Name != "NewName" {
 		t.Fatalf("expected outline cache invalidated after recursive fs.cp, got %+v err=%v", ol4, err)
 	}
+
+	// 3. Partial failure mid-loop in recursive fs.cp must still invalidate outline cache for already-overwritten targets.
+	partSrcDir := filepath.Join(dirA, "partial_src")
+	partDstDir := filepath.Join(dirA, "partial_dst")
+	_ = os.MkdirAll(partSrcDir, 0o755)
+	_ = os.MkdirAll(partDstDir, 0o755)
+	partDstA := filepath.Join(partDstDir, "a.go")
+	partSrcA := filepath.Join(partSrcDir, "a.go")
+	partSrcZ := filepath.Join(partSrcDir, "z.go")
+	// Pre-create partial_dst/z.go as a directory so copying file z.go fails AFTER a.go has already been overwritten.
+	_ = os.MkdirAll(filepath.Join(partDstDir, "z.go"), 0o755)
+	_ = os.WriteFile(partDstA, []byte(v1), 0o644)
+	_ = os.WriteFile(partSrcA, []byte(v2), 0o644)
+	_ = os.WriteFile(partSrcZ, []byte(v2), 0o644)
+	_ = os.Chtimes(partDstA, fixedTime, fixedTime)
+
+	ol5, err := defaultOutlineCache.getOrParse(dirA, partDstA)
+	if err != nil || len(ol5.Symbols) == 0 || ol5.Symbols[0].Name != "OldName" {
+		t.Fatalf("expected initial partial outline OldName, got %+v err=%v", ol5, err)
+	}
+	if _, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Code:       `await fs.cp("partial_src", "partial_dst", { recursive: true });`,
+		Cwd:        dirA,
+		Workspaces: wsSet,
+		Timeout:    5 * time.Second,
+	}, binders...); err == nil {
+		t.Fatal("expected recursive fs.cp to fail mid-loop when destination file path is an existing directory")
+	}
+	_ = os.Chtimes(partDstA, fixedTime, fixedTime)
+	ol6, err := defaultOutlineCache.getOrParse(dirA, partDstA)
+	if err != nil || len(ol6.Symbols) == 0 || ol6.Symbols[0].Name != "NewName" {
+		t.Fatalf("expected outline cache invalidated for already-overwritten a.go on mid-loop failure, got %+v err=%v", ol6, err)
+	}
 }
 
 func TestWindowsJunctionHandlingInFsCpAndASTSearch(t *testing.T) {
@@ -197,6 +230,36 @@ func TestWindowsJunctionHandlingInFsCpAndASTSearch(t *testing.T) {
 	if err != nil || string(got) != "in-workspace-junction" {
 		t.Fatalf("copied junction file mismatch: got=%q err=%v", string(got), err)
 	}
+
+	// 3b. Copying a directory junction directly as `from` must succeed (no false-positive cycle).
+	directTarget := filepath.Join(ws, "direct_junction_target")
+	_ = os.MkdirAll(filepath.Join(directTarget, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(directTarget, "nested", "root.txt"), []byte("direct-junction-root"), 0o644)
+	directLink := filepath.Join(ws, "j_direct_root")
+	mkJunction(directLink, directTarget)
+
+	if _, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Code:    `await fs.cp("j_direct_root", "dst_direct_root", { recursive: true });`,
+		Cwd:     ws,
+		Timeout: 5 * time.Second,
+	}, fsb); err != nil {
+		t.Fatalf("expected direct directory junction recursive fs.cp to succeed, got: %v", err)
+	}
+	gotDirect, err := os.ReadFile(filepath.Join(ws, "dst_direct_root", "nested", "root.txt"))
+	if err != nil || string(gotDirect) != "direct-junction-root" {
+		t.Fatalf("direct junction root copied file mismatch: got=%q err=%v", string(gotDirect), err)
+	}
+
+	// 3c. Copying a directory junction whose target contains a real back-edge cycle must still fail.
+	mkJunction(filepath.Join(directTarget, "back_to_root"), directTarget)
+	if _, err := sandbox.Execute(context.Background(), sandbox.ExecRequest{
+		Code:    `await fs.cp("j_direct_root", "dst_direct_cycle", { recursive: true });`,
+		Cwd:     ws,
+		Timeout: 5 * time.Second,
+	}, fsb); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycle") {
+		t.Fatalf("expected cycle error copying junction with inner back-edge, got: %v", err)
+	}
+	_ = os.Remove(filepath.Join(directTarget, "back_to_root"))
 
 	// 4. ast.search skips junctions cleanly (never follows sensitive outside junction).
 	if err := os.WriteFile(filepath.Join(ws, "safe.go"), []byte("package safe\nfunc SafeFunc() {}\n"), 0o644); err != nil {
