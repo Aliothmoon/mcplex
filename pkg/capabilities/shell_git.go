@@ -23,31 +23,32 @@ import (
 )
 
 var allowedGitReadSubcommands = map[string]bool{
-	"status":       true,
-	"diff":         true,
-	"log":          true,
-	"show":         true,
-	"branch":       true,
-	"rev-parse":    true,
-	"ls-files":     true,
-	"grep":         true,
-	"blame":        true,
-	"shortlog":     true,
-	"describe":     true,
-	"tag":          true,
-	"remote":       true,
-	"worktree":     true,
-	"stash":        true,
-	"for-each-ref": true,
-	"show-ref":     true,
-	"rev-list":     true,
-	"ls-tree":      true,
-	"merge-base":   true,
-	"name-rev":     true,
-	"diff-tree":    true,
-	"check-ignore": true,
-	"cat-file":     true,
-	"cherry":       true,
+	"status":        true,
+	"diff":          true,
+	"log":           true,
+	"show":          true,
+	"branch":        true,
+	"rev-parse":     true,
+	"ls-files":      true,
+	"grep":          true,
+	"blame":         true,
+	"shortlog":      true,
+	"describe":      true,
+	"tag":           true,
+	"remote":        true,
+	"worktree":      true,
+	"stash":         true,
+	"for-each-ref":  true,
+	"show-ref":      true,
+	"rev-list":      true,
+	"ls-tree":       true,
+	"merge-base":    true,
+	"name-rev":      true,
+	"diff-tree":     true,
+	"check-ignore":  true,
+	"cat-file":      true,
+	"cherry":        true,
+	"count-objects": true,
 }
 
 var shellStreamSeq atomic.Int64
@@ -150,7 +151,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 
 	gitAsync := map[string]sandbox.AsyncHostFunc{
 		"status": func(ctx context.Context, args []any) (any, error) {
-			repoDir, _, err := b.resolveGitDirAndTailInEnv(env, args)
+			repoDir, err := b.resolveGitRepoDirOnlyInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -202,7 +203,7 @@ func (b *ShellGitBinder) Bind(env *sandbox.ExecutionEnv) error {
 			return gitText(env, "git.show", out, dropped, err)
 		},
 		"branch": func(ctx context.Context, args []any) (any, error) {
-			repoDir, _, err := b.resolveGitDirAndTailInEnv(env, args)
+			repoDir, err := b.resolveGitRepoDirOnlyInEnv(env, args)
 			if err != nil {
 				return nil, err
 			}
@@ -310,12 +311,19 @@ func parseCommandTimeout(opts map[string]any, fallback time.Duration) (time.Dura
 	return clampShellTimeout(dur), explicit
 }
 
+func effectiveMaxShellTimeout() time.Duration {
+	if maxDur := sandbox.EffectiveMaxTimeout(); maxDur > 0 {
+		return maxDur
+	}
+	return MaxShellTimeout
+}
+
 func clampShellTimeout(dur time.Duration) time.Duration {
 	if dur < 100*time.Millisecond {
 		return 100 * time.Millisecond
 	}
-	if dur > MaxShellTimeout {
-		return MaxShellTimeout
+	if maxDur := effectiveMaxShellTimeout(); dur > maxDur {
+		return maxDur
 	}
 	return dur
 }
@@ -358,11 +366,11 @@ func extendDeadlineForChecks(env *sandbox.ExecutionEnv, op string, args []any) {
 		concurrency = 8
 	}
 
-	itemDurs := make([]time.Duration, 0, min(len(rawList), maxChecksPerCall))
-	for i, item := range rawList {
-		if i >= maxChecksPerCall {
-			break
-		}
+	if len(rawList) == 0 || len(rawList) > maxChecksPerCall {
+		return
+	}
+	itemDurs := make([]time.Duration, 0, len(rawList))
+	for _, item := range rawList {
 		if m, ok := item.(map[string]any); ok && m != nil {
 			if d, explicit := parseCommandTimeout(m, defaultDur); explicit {
 				hasExplicit = true
@@ -389,8 +397,8 @@ func extendDeadlineForChecks(env *sandbox.ExecutionEnv, op string, args []any) {
 		}
 		totalBudget += waveMax
 	}
-	if totalBudget > MaxShellTimeout {
-		totalBudget = MaxShellTimeout
+	if maxDur := effectiveMaxShellTimeout(); totalBudget > maxDur {
+		totalBudget = maxDur
 	}
 	if totalBudget > 0 {
 		env.ExtendDefaultDeadline(op, totalBudget)
@@ -430,8 +438,8 @@ func (b *ShellGitBinder) runShellWithEncoding(parentCtx context.Context, toolNam
 	if timeoutDur <= 0 {
 		timeoutDur = DefaultShellTimeout
 	}
-	if timeoutDur > MaxShellTimeout {
-		timeoutDur = MaxShellTimeout
+	if maxDur := effectiveMaxShellTimeout(); timeoutDur > maxDur {
+		timeoutDur = maxDur
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, timeoutDur)
 	defer cancel()
@@ -1084,6 +1092,9 @@ func (b *ShellGitBinder) validateGitReadPaths(repoDir string, gitArgs []string) 
 				continue
 			}
 			if strings.HasPrefix(p, ":") {
+				if isSafeGitExcludePathspec(p) {
+					continue
+				}
 				return sandbox.NewHostError(sandbox.KindBadArgs, nil, "git pathspec magic %q is not allowed in read-only git.*", p)
 			}
 			if _, err := b.Policy.ResolveAndCheckRead(repoDir, p); err != nil {
@@ -1141,6 +1152,9 @@ func (b *ShellGitBinder) validateGitReadPaths(repoDir string, gitArgs []string) 
 	}
 
 	for _, pos := range positionals {
+		if isSafeGitExcludePathspec(pos) {
+			continue
+		}
 		// Check <rev>:<path> syntax (e.g. `HEAD:vault/secret.txt` or `stash@{0}:vault/secret.txt`),
 		// ignoring colons inside reflog braces like `HEAD@{10:30}`.
 		if !isWindowsVolumeArg(pos) && strings.Contains(pos, ":") {
@@ -1169,6 +1183,65 @@ func (b *ShellGitBinder) validateGitReadPaths(repoDir string, gitArgs []string) 
 		}
 	}
 	return nil
+}
+
+var allowedGitExcludePathspecMagic = map[string]bool{
+	"exclude": true,
+	"top":     true,
+	"icase":   true,
+	"literal": true,
+	"glob":    true,
+}
+
+// isSafeGitExcludePathspec reports whether p is a strictly read-only negative/exclude git pathspec
+// (e.g. `:!pattern`, `:^pattern`, `:/!pattern`, `:(exclude)pattern`, `:(top,exclude)pattern`,
+// `:(icase,exclude)pattern`). Positive magic such as `:(top)file` and unknown/attribute magic
+// remain rejected so directory confinement cannot be bypassed.
+func isSafeGitExcludePathspec(p string) bool {
+	if !strings.HasPrefix(p, ":") || len(p) < 2 {
+		return false
+	}
+	rest := p[1:]
+	if strings.HasPrefix(rest, "(") {
+		closeIdx := strings.IndexByte(rest, ')')
+		if closeIdx <= 1 {
+			return false
+		}
+		if strings.TrimSpace(rest[closeIdx+1:]) == "" {
+			return false
+		}
+		hasExclude := false
+		for _, kw := range strings.Split(rest[1:closeIdx], ",") {
+			if kw == "" || !allowedGitExcludePathspecMagic[kw] {
+				return false
+			}
+			if kw == "exclude" {
+				hasExclude = true
+			}
+		}
+		return hasExclude
+	}
+	hasExclude := false
+	i := 0
+	for i < len(rest) {
+		switch rest[i] {
+		case '!', '^':
+			hasExclude = true
+			i++
+		case '/':
+			i++
+		default:
+			goto doneShort
+		}
+	}
+doneShort:
+	if !hasExclude {
+		return false
+	}
+	if i < len(rest) && rest[i] == ':' {
+		i++
+	}
+	return strings.TrimSpace(rest[i:]) != ""
 }
 
 func isWindowsVolumeArg(s string) bool {
@@ -1401,25 +1474,111 @@ func runGitStructuredStatus(ctx context.Context, cwd string) (map[string]any, er
 	}, nil
 }
 
+const shExecUsageHint = "sh.exec takes (cmdString, opts?); to pass an argv array use sh.run(cmd, args, opts?)"
+
 func parseCmdAndOpts(args []any) (string, map[string]any, error) {
 	if len(args) == 0 || args[0] == nil {
-		return "", nil, errors.New("sh.exec requires a command string or options object")
+		return "", nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "sh.exec requires a command string or options object")
 	}
 	if s, ok := args[0].(string); ok {
 		var opts map[string]any
-		if len(args) > 1 {
-			opts, _ = args[1].(map[string]any)
+		if len(args) > 1 && args[1] != nil {
+			m, ok := args[1].(map[string]any)
+			if !ok {
+				return "", nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, shExecUsageHint)
+			}
+			opts = m
 		}
 		return s, opts, nil
 	}
 	if m, ok := args[0].(map[string]any); ok {
 		c := firstString(m, "command", "cmd", "commandLine", "script")
 		if c == "" {
-			return "", nil, errors.New("sh.exec: 'command' cannot be empty")
+			return "", nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "sh.exec: 'command' cannot be empty")
 		}
 		return c, m, nil
 	}
-	return "", nil, errors.New("invalid sh.exec arguments")
+	return "", nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, shExecUsageHint)
+}
+
+// resolveGitRepoDirOnlyInEnv resolves the target directory for git.status and git.branch, which only accept
+// a repo directory (allowing spaces in directory paths) or options object — never git tail flags.
+func (b *ShellGitBinder) resolveGitRepoDirOnlyInEnv(env *sandbox.ExecutionEnv, args []any) (string, error) {
+	baseCwd := ""
+	if env != nil {
+		baseCwd = env.Cwd
+	}
+	if len(args) == 0 || args[0] == nil {
+		return baseCwd, nil
+	}
+	if m, ok := args[0].(map[string]any); ok {
+		sub, ws := firstString(m, "cwd", "repo", "repoPath"), firstString(m, "workspace", "ws")
+		if sub == "" && ws == "" {
+			return baseCwd, nil
+		}
+		rawDir, dErr := resolveDirInEnv(env, sub, m)
+		if dErr != nil {
+			return "", dErr
+		}
+		resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir)
+		if err != nil {
+			return "", err
+		}
+		fi, stErr := os.Stat(resolved)
+		if stErr != nil {
+			return "", stErr
+		}
+		if !fi.IsDir() {
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is not a directory", sub)
+		}
+		return resolved, nil
+	}
+	if s, ok := args[0].(string); ok {
+		if strings.TrimSpace(s) == "" {
+			return baseCwd, nil
+		}
+		rawDir, dErr := resolveDirInEnv(env, s, nil)
+		if dErr != nil {
+			return "", dErr
+		}
+		resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir)
+		if err != nil {
+			return "", err
+		}
+		fi, stErr := os.Stat(resolved)
+		if stErr != nil {
+			return "", stErr
+		}
+		if !fi.IsDir() {
+			return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is not a directory", s)
+		}
+		return resolved, nil
+	}
+	return "", sandbox.NewHostError(sandbox.KindBadArgs, nil, "expected a directory path or options object")
+}
+
+func isGitRepoDirCandidate(env *sandbox.ExecutionEnv, raw, resolved string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if filepath.IsAbs(trimmed) {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "@") && env != nil && env.Workspaces != nil {
+		if _, _, ok := env.Workspaces.ExpandAliasPath(env.Cwd, trimmed); ok {
+			return true
+		}
+	}
+	if env != nil && env.Workspaces != nil && env.Workspaces.IsMulti() {
+		if ws, ok := env.Workspaces.ByName(trimmed); ok && filepath.Clean(ws.Path) == filepath.Clean(resolved) {
+			return true
+		}
+	}
+	if _, err := os.Stat(filepath.Join(resolved, ".git")); err == nil {
+		return true
+	}
+	return false
 }
 
 // resolveGitDirAndTail supports targeting external repositories via `{ cwd: "D:/OtherRepo", ... }`
@@ -1452,18 +1611,21 @@ func (b *ShellGitBinder) resolveGitDirAndTailInEnv(env *sandbox.ExecutionEnv, ar
 		tail, err := optionalGitTailArgs(args)
 		return repoDir, tail, err
 	}
-	// If first arg is a string with no git flags (e.g. `git.status("D:/OtherRepo")` or `git.status("mcplex")`),
-	// check if it resolves to an existing workspace or directory.
-	if s, ok := args[0].(string); ok && !strings.HasPrefix(strings.TrimSpace(s), "-") && !strings.ContainsAny(s, " \t") {
-		if rawDir, dErr := resolveDirInEnv(env, s, nil); dErr == nil {
-			if resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir); err == nil {
-				if fi, stErr := os.Stat(resolved); stErr == nil && fi.IsDir() {
-					var rest []string
-					var err error
-					if len(args) > 1 {
-						rest, err = optionalGitTailArgs(args[1:])
+	// Only treat a bare string first arg to git.diff/git.log/git.show as repoDir when it is a workspace alias,
+	// an absolute path, or has its own `.git` entry — never a plain subdirectory of the current repo.
+	if s, ok := args[0].(string); ok && !strings.HasPrefix(strings.TrimSpace(s), "-") {
+		trimmed := strings.TrimSpace(s)
+		if filepath.IsAbs(trimmed) || !strings.ContainsAny(s, " \t") {
+			if rawDir, dErr := resolveDirInEnv(env, s, nil); dErr == nil {
+				if resolved, err := b.Policy.ResolveAndCheckRead(baseCwd, rawDir); err == nil {
+					if fi, stErr := os.Stat(resolved); stErr == nil && fi.IsDir() && isGitRepoDirCandidate(env, s, resolved) {
+						var rest []string
+						var err error
+						if len(args) > 1 {
+							rest, err = optionalGitTailArgs(args[1:])
+						}
+						return resolved, rest, err
 					}
-					return resolved, rest, err
 				}
 			}
 		}

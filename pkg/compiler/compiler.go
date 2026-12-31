@@ -118,14 +118,29 @@ func Compile(code string, payloads map[string]string) (*CompileResult, error) {
 				details = append(details, "  "+msg.Text)
 			}
 		}
+		addedEscapeHint := false
+		addedPayloadsHint := false
+		addedImportHint := false
 		for _, msg := range res.Errors {
-			if strings.Contains(msg.Text, "Unterminated string literal") || strings.Contains(msg.Text, "Unterminated template") {
-				details = append(details, "  Hint: pass multiline code, C/SQL/HTML snippets, or replacement text in top-level 'payloads' (e.g. payloads: { snippet: \"...\" }) and reference P.snippet instead of inline string literals.")
-				break
+			if !addedEscapeHint && (isBackslashEscapeSyntaxError(msg, srcLines) || strings.Contains(msg.Text, "Legacy octal escape")) {
+				details = append(details, "  Hint: Windows backslash paths inside JS strings/template literals trigger escape sequences (\\u, \\x, octal); use forward slashes (C:/...), String.raw, or top-level 'payloads' (P.key).")
+				addedEscapeHint = true
+				addedPayloadsHint = true
+				continue
 			}
-			if strings.Contains(msg.Text, "\"import\"") {
+			if !addedPayloadsHint && (strings.Contains(msg.Text, "Unterminated string literal") || strings.Contains(msg.Text, "Unterminated template")) {
+				details = append(details, "  Hint: pass multiline code, C/SQL/HTML snippets, or replacement text in top-level 'payloads' (e.g. payloads: { snippet: \"...\" }) and reference P.snippet instead of inline string literals.")
+				addedPayloadsHint = true
+				continue
+			}
+			if !addedImportHint && strings.Contains(msg.Text, "\"import\"") {
 				details = append(details, "  Hint: built-in node:* modules work via import/require; external npm packages or local disk JS modules are not available in the isolated PTC sandbox — use sh.run(\"node\", [...]) instead.")
-				break
+				addedImportHint = true
+				continue
+			}
+			if !addedPayloadsHint && (strings.Contains(msg.Text, "Expected ") || strings.Contains(msg.Text, "Unexpected ")) && hasUnescapedBacktickContext(msg, srcLines) {
+				details = append(details, "  Hint: unescaped backticks or quotes inside template literals break parsing; pass multiline code or scripts in top-level 'payloads' (e.g. payloads: { script: \"...\" }) and reference P.script.")
+				addedPayloadsHint = true
 			}
 		}
 		return nil, &CompileError{
@@ -139,6 +154,71 @@ func Compile(code string, payloads map[string]string) (*CompileResult, error) {
 		SourceMap:  res.Map,
 		SourceLine: srcLines,
 	}, nil
+}
+
+func clampUserLine(esbuildLine, numLines int) int {
+	userLine := esbuildLine - wrapperPrefixLines
+	if userLine < 1 {
+		return 1
+	}
+	if userLine > numLines {
+		return numLines
+	}
+	return userLine
+}
+
+func isBackslashEscapeSyntaxError(msg api.Message, srcLines []string) bool {
+	if msg.Location == nil || len(srcLines) == 0 {
+		return false
+	}
+	if !strings.HasPrefix(msg.Text, `Syntax error "`) || !strings.HasSuffix(msg.Text, `"`) {
+		return false
+	}
+	ch := msg.Text[len(`Syntax error "`) : len(msg.Text)-1]
+	if ch == "" {
+		return false
+	}
+	line := srcLines[clampUserLine(msg.Location.Line, len(srcLines))-1]
+	colEnd := msg.Location.Column + len(ch)
+	if colEnd <= 0 || colEnd > len(line) {
+		colEnd = len(line)
+	}
+	prefix := line[:colEnd]
+	return strings.Contains(prefix, `\u`) || strings.Contains(prefix, `\x`)
+}
+
+func countUnescapedBackticks(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '`' {
+			n++
+		}
+	}
+	return n
+}
+
+func hasUnescapedBacktickContext(msg api.Message, srcLines []string) bool {
+	if msg.Location == nil || len(srcLines) == 0 {
+		return false
+	}
+	lineIdx := clampUserLine(msg.Location.Line, len(srcLines)) - 1
+	if countUnescapedBackticks(srcLines[lineIdx]) > 0 {
+		return true
+	}
+	beforeCount := 0
+	totalCount := 0
+	for i, l := range srcLines {
+		c := countUnescapedBackticks(l)
+		totalCount += c
+		if i < lineIdx {
+			beforeCount += c
+		}
+	}
+	return beforeCount > 0 && totalCount%2 == 1
 }
 
 func builtinModuleTargetExpr(mod string) (expr string, identMatchesGlobal bool) {

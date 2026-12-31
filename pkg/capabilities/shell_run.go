@@ -34,9 +34,16 @@ func parseRunArgs(args []any) (file string, argv []string, opts map[string]any, 
 	case string:
 		file = first
 		if len(rest) > 0 {
-			if list, ok := rest[0].([]any); ok {
-				argv = toArgv(list)
+			switch second := rest[0].(type) {
+			case nil:
 				rest = rest[1:]
+			case []any:
+				argv = toArgv(second)
+				rest = rest[1:]
+			case map[string]any:
+				// sh.run(file, opts) shorthand with empty argv
+			default:
+				return "", nil, nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, `sh.run expects args as string[] (e.g. sh.run("git", ["--version"]))`)
 			}
 		}
 	case []any:
@@ -51,8 +58,12 @@ func parseRunArgs(args []any) (file string, argv []string, opts map[string]any, 
 	if strings.TrimSpace(file) == "" {
 		return "", nil, nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "empty file name")
 	}
-	if len(rest) > 0 {
-		opts, _ = rest[0].(map[string]any)
+	if len(rest) > 0 && rest[0] != nil {
+		m, ok := rest[0].(map[string]any)
+		if !ok {
+			return "", nil, nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "options argument must be an object")
+		}
+		opts = m
 	}
 	return file, argv, opts, nil
 }
@@ -178,18 +189,33 @@ func resolveExecutableWithEnv(cwd, file string, extraEnv map[string]any) (string
 func lookPathInCustomPATH(file, pathEnv string) (string, bool) {
 	var exts []string
 	if runtime.GOOS == "windows" {
-		if filepath.Ext(file) != "" {
-			exts = []string{""}
-		} else {
-			rawExt := os.Getenv("PATHEXT")
-			if rawExt == "" {
-				rawExt = ".COM;.EXE;.BAT;.CMD"
+		rawExt := os.Getenv("PATHEXT")
+		if rawExt == "" {
+			rawExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		var pathExts []string
+		for _, e := range strings.Split(rawExt, ";") {
+			if e != "" {
+				pathExts = append(pathExts, e)
 			}
-			for _, e := range strings.Split(rawExt, ";") {
-				if e != "" {
-					exts = append(exts, e)
+		}
+		fileExt := filepath.Ext(file)
+		hasKnownExt := false
+		if fileExt != "" {
+			for _, e := range pathExts {
+				if strings.EqualFold(fileExt, e) {
+					hasKnownExt = true
+					break
 				}
 			}
+		}
+		if hasKnownExt {
+			exts = []string{""}
+		} else {
+			if fileExt != "" {
+				exts = append(exts, "")
+			}
+			exts = append(exts, pathExts...)
 		}
 	} else {
 		exts = []string{""}
@@ -241,6 +267,9 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 	extraEnv, _ := opts["env"].(map[string]any)
 	resolved, err := resolveExecutableWithEnv(cwd, file, extraEnv)
 	if err != nil {
+		if strings.ContainsAny(file, " \t") {
+			return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "%s: command not found; sh.run takes (file, args[]) without a shell; use sh.run(cmd, [...args]) or sh.exec(commandString)", file)
+		}
 		return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "%s: command not found", file)
 	}
 	if runtime.GOOS == "windows" {
@@ -315,10 +344,12 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 	runErr := runManagedCmd(cmd)
 	durMs := time.Since(start).Milliseconds()
 
-	if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil && parentCtx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
+	parentErr := parentCtx.Err()
+	parentTimedOut := errors.Is(parentErr, context.DeadlineExceeded)
+	if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil && parentErr == nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
 		runErr = nil
 	}
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(parentCtx.Err(), context.DeadlineExceeded)
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || parentTimedOut
 	exitCode := 0
 	spawnErr := ""
 	if runErr != nil {
@@ -385,8 +416,22 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 		}
 		return nil, fmt.Errorf("%s: %s", file, spawnErr)
 	}
-	if parentCtx.Err() != nil {
-		return nil, fmt.Errorf("%s canceled after %dms (outer program ended)", line, durMs)
+	if parentErr != nil {
+		partial := formatRunPartialOutput(cleanOut, cleanErr, 8000)
+		if parentTimedOut {
+			longHint := "for >15s long tasks or daemons use the spawn + task tools"
+			if b.Policy != nil && b.Policy.NativeEscalationHint() {
+				longHint = "for >15s long tasks use built-in run_command + manage_task"
+			}
+			if partial != "" {
+				return nil, fmt.Errorf("%s TIMED OUT after %dms (process tree terminated; %s)\n%s", line, durMs, longHint, partial)
+			}
+			return nil, fmt.Errorf("%s TIMED OUT after %dms (process tree terminated; %s)", line, durMs, longHint)
+		}
+		if partial != "" {
+			return nil, fmt.Errorf("%s CANCELED after %dms (outer execution already ended)\n%s", line, durMs, partial)
+		}
+		return nil, fmt.Errorf("%s CANCELED after %dms (outer execution already ended)", line, durMs)
 	}
 	for name, buf := range map[string]*limitedSyncBuffer{"stdout": stdout, "stderr": stderr} {
 		if d := buf.droppedBytes(); d > 0 {
@@ -420,6 +465,24 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 		return nil, sandbox.NewHostError(kind, map[string]any{"exitCode": exitCode}, "`%s` exit %d: %s", line, exitCode, output.TruncateHeadTailBytes(detail, 2000, ""))
 	}
 	return res, nil
+}
+
+func formatRunPartialOutput(cleanOut, cleanErr string, maxBytes int) string {
+	var parts []string
+	if s := strings.TrimSpace(cleanOut); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(cleanErr); s != "" {
+		parts = append(parts, "[stderr]\n"+s)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	combined := strings.Join(parts, "\n")
+	if len(combined) > maxBytes {
+		return output.TruncateHeadTailBytes(combined, maxBytes, "")
+	}
+	return combined
 }
 
 // cleanStream normalizes CRLF, strips ANSI colors and the trailing newline so `stdout` is ready for split/JSON.parse.
@@ -458,11 +521,15 @@ func mergeEnv(extra map[string]any) []string {
 	effective := make(map[string]string, len(extra))
 	override := make(map[string]bool, len(extra))
 	for k, v := range extra {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00") {
+			continue
+		}
+		nk := norm(k)
 		if v == nil {
+			override[nk] = true
 			continue
 		}
 		sv := fmt.Sprint(v)
-		nk := norm(k)
 		if strings.EqualFold(sv, "[redacted]") {
 			if _, existsInHost := baseByNorm[nk]; existsInHost {
 				continue
@@ -523,73 +590,145 @@ func maybeSpillWindowsInlineScript(resolvedExe string, argv []string) ([]string,
 	base := strings.ToLower(strings.TrimSuffix(filepath.Base(resolvedExe), filepath.Ext(resolvedExe)))
 	switch {
 	case base == "python" || base == "python3" || strings.HasPrefix(base, "python3."):
-		for i := 0; i+1 < len(argv); i++ {
-			if argv[i] == "-c" && len(argv[i+1]) > 16000 {
-				tmp, cleanup, err := writeTempScript("ptc-py-*.py", []byte(argv[i+1]))
-				if err != nil {
-					return argv, nil
+		for i := 0; i < len(argv); i++ {
+			a := argv[i]
+			if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
+				break
+			}
+			if a == "-m" {
+				break
+			}
+			if a == "-c" {
+				if i+1 < len(argv) && len(argv[i+1]) > 16000 {
+					tmp, cleanup, err := writeTempScript("ptc-py-*.py", []byte(argv[i+1]))
+					if err != nil {
+						return argv, nil
+					}
+					next := make([]string, 0, len(argv))
+					next = append(next, argv[:i]...)
+					next = append(next, tmp)
+					next = append(next, argv[i+2:]...)
+					return next, cleanup
 				}
-				next := make([]string, 0, len(argv))
-				next = append(next, argv[:i]...)
-				next = append(next, tmp)
-				next = append(next, argv[i+2:]...)
-				return next, cleanup
+				break
+			}
+			if (a == "-W" || a == "-X" || a == "--check-hash-based-pycs") && i+1 < len(argv) {
+				i++
 			}
 		}
 
 	case base == "node" || base == "bun":
 		isESM := false
-		for _, a := range argv {
+		for i := 0; i < len(argv); i++ {
+			a := argv[i]
+			if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
+				break
+			}
+			if a == "-p" || a == "--print" {
+				break
+			}
 			if a == "--input-type=module" {
 				isESM = true
+				continue
 			}
-		}
-		for i := 0; i+1 < len(argv); i++ {
-			if (argv[i] == "-e" || argv[i] == "--eval") && len(argv[i+1]) > 16000 {
-				pat := "ptc-js-*.js"
-				if isESM {
-					pat = "ptc-js-*.mjs"
+			if a == "--input-type" && i+1 < len(argv) {
+				if argv[i+1] == "module" {
+					isESM = true
 				}
-				tmp, cleanup, err := writeTempScript(pat, []byte(argv[i+1]))
-				if err != nil {
-					return argv, nil
-				}
-				next := make([]string, 0, len(argv))
-				for _, before := range argv[:i] {
-					if before != "--input-type=module" {
-						next = append(next, before)
+				i++
+				continue
+			}
+			if a == "-e" || a == "--eval" {
+				if i+1 < len(argv) && len(argv[i+1]) > 16000 {
+					pat := "ptc-js-*.js"
+					if isESM {
+						pat = "ptc-js-*.mjs"
 					}
+					tmp, cleanup, err := writeTempScript(pat, []byte(argv[i+1]))
+					if err != nil {
+						return argv, nil
+					}
+					next := make([]string, 0, len(argv))
+					for j := 0; j < i; j++ {
+						if argv[j] == "--input-type=module" {
+							continue
+						}
+						if argv[j] == "--input-type" && j+1 < i && argv[j+1] == "module" {
+							j++
+							continue
+						}
+						next = append(next, argv[j])
+					}
+					next = append(next, tmp)
+					// In `node -e code -- arg1`, strip leading `--` separator when switching to `node file.js arg1` so process.argv aligns.
+					tail := argv[i+2:]
+					if len(tail) > 0 && tail[0] == "--" {
+						tail = tail[1:]
+					}
+					next = append(next, tail...)
+					return next, cleanup
 				}
-				next = append(next, tmp)
-				// In `node -e code -- arg1`, strip leading `--` separator when switching to `node file.js arg1` so process.argv aligns.
-				tail := argv[i+2:]
-				if len(tail) > 0 && tail[0] == "--" {
-					tail = tail[1:]
-				}
-				next = append(next, tail...)
-				return next, cleanup
+				break
+			}
+			if nodeFlagTakesValue(a) && i+1 < len(argv) {
+				i++
 			}
 		}
 
 	case base == "pwsh" || base == "powershell":
-		for i := 0; i+1 < len(argv); i++ {
-			low := strings.ToLower(argv[i])
-			if (low == "-c" || low == "-command") && len(argv[i+1]) > 16000 {
-				// Prepend UTF-8 BOM so Windows PowerShell 5.1 and pwsh 7 both decode non-ASCII scripts identically.
-				raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(argv[i+1])...)
-				tmp, cleanup, err := writeTempScript("ptc-ps-*.ps1", raw)
-				if err != nil {
-					return argv, nil
+		for i := 0; i < len(argv); i++ {
+			a := argv[i]
+			if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
+				break
+			}
+			low := strings.ToLower(a)
+			if low == "-f" || low == "-file" || low == "-e" || low == "-ec" || low == "-encodedcommand" {
+				break
+			}
+			if low == "-c" || low == "-command" {
+				if i+1 < len(argv) && len(argv[i+1]) > 16000 {
+					// Prepend UTF-8 BOM so Windows PowerShell 5.1 and pwsh 7 both decode non-ASCII scripts identically.
+					raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(argv[i+1])...)
+					tmp, cleanup, err := writeTempScript("ptc-ps-*.ps1", raw)
+					if err != nil {
+						return argv, nil
+					}
+					next := make([]string, 0, len(argv)+1)
+					next = append(next, argv[:i]...)
+					next = append(next, "-File", tmp)
+					next = append(next, argv[i+2:]...)
+					return next, cleanup
 				}
-				next := make([]string, 0, len(argv)+1)
-				next = append(next, argv[:i]...)
-				next = append(next, "-File", tmp)
-				next = append(next, argv[i+2:]...)
-				return next, cleanup
+				break
+			}
+			if pwshFlagTakesValue(low) && i+1 < len(argv) {
+				i++
 			}
 		}
 	}
 	return argv, nil
+}
+
+func nodeFlagTakesValue(flag string) bool {
+	switch flag {
+	case "-r", "--require", "--import", "--loader", "--experimental-loader",
+		"-C", "--conditions", "--env-file", "--env-file-if-exists",
+		"--max-old-space-size", "--title", "--redirect-warnings",
+		"--diagnostic-dir", "--cpu-prof-dir", "--heap-prof-dir":
+		return true
+	}
+	return false
+}
+
+func pwshFlagTakesValue(lowFlag string) bool {
+	switch lowFlag {
+	case "-executionpolicy", "-ep", "-windowstyle", "-w",
+		"-inputformat", "-if", "-outputformat", "-of",
+		"-configurationname", "-workingdirectory", "-wd",
+		"-settingsfile", "-custompipename", "-version":
+		return true
+	}
+	return false
 }
 
 func writeTempScript(pattern string, content []byte) (string, func(), error) {

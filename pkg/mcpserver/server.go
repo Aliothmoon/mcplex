@@ -778,9 +778,9 @@ func (s *Server) execToolDefinition() map[string]any {
 }
 
 func (s *Server) execCodeArgDescription() string {
-	globals := "`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `state`, `tools`, `mcp`, `P`/`payloads`"
+	globals := "`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `state`, `workspaces`, `tools`, `mcp`, `P`/`payloads`"
 	if s.opts.Tools.Tasks {
-		globals = "`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `tasks`, `state`, `tools`, `mcp`, `P`/`payloads`"
+		globals = "`fs`, `search`, `ast`, `edit`, `tx`, `git`, `sh`, `tasks`, `state`, `workspaces`, `tools`, `mcp`, `P`/`payloads`"
 	}
 	return "TypeScript async function body (top-level `await`, `print()`/`console.log()` stdout, and `return` supported; do not wrap in `async function`). Globals: " + globals + ", plus `Buffer`, `TextEncoder`/`TextDecoder`, `btoa`/`atob`, `path`, `crypto`, `URL`/`URLSearchParams`, `process`/`os`, `setTimeout`, `structuredClone`."
 }

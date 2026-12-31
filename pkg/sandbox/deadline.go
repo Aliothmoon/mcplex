@@ -16,15 +16,16 @@ type extendableDeadlineCtx struct {
 	maxDeadline time.Time
 	explicit    bool
 
-	mu          sync.Mutex
-	deadline    time.Time
-	done        chan struct{}
-	err         error
-	timer       *time.Timer
-	gen         uint64
-	stopParent  func() bool
-	closed      bool
-	clippedNote string
+	mu           sync.Mutex
+	deadline     time.Time
+	done         chan struct{}
+	err          error
+	timer        *time.Timer
+	gen          uint64
+	stopParent   func() bool
+	closed       bool
+	clippedNotes map[string]string
+	clippedOrder []string
 }
 
 func newExtendableDeadlineCtx(parent context.Context, initial, maxDur time.Duration, explicit bool) (*extendableDeadlineCtx, context.CancelFunc) {
@@ -155,8 +156,19 @@ func (c *extendableDeadlineCtx) extendOrNote(op string, need time.Duration) bool
 		return false
 	}
 	if c.explicit {
-		if time.Now().Add(need).After(c.deadline) && c.clippedNote == "" {
-			c.clippedNote = fmt.Sprintf("%s requested timeoutMs=%d", op, need.Milliseconds())
+		outerBudget := c.deadline.Sub(c.startedAt)
+		if need > outerBudget {
+			rem := time.Until(c.deadline).Round(time.Millisecond)
+			if rem < 0 {
+				rem = 0
+			}
+			if c.clippedNotes == nil {
+				c.clippedNotes = map[string]string{}
+			}
+			if _, exists := c.clippedNotes[op]; !exists {
+				c.clippedOrder = append(c.clippedOrder, op)
+			}
+			c.clippedNotes[op] = fmt.Sprintf("%s requested timeoutMs=%d (remaining outer budget %dms)", op, need.Milliseconds(), rem.Milliseconds())
 		}
 		return false
 	}
@@ -191,14 +203,36 @@ func (c *extendableDeadlineCtx) effectiveTimeout(fallback time.Duration) time.Du
 	return d
 }
 
+func (c *extendableDeadlineCtx) clearClippedNote(op string) {
+	if c == nil || op == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.clippedNotes[op]; !ok {
+		return
+	}
+	delete(c.clippedNotes, op)
+	for i, name := range c.clippedOrder {
+		if name == op {
+			c.clippedOrder = append(c.clippedOrder[:i], c.clippedOrder[i+1:]...)
+			break
+		}
+	}
+}
+
 func (c *extendableDeadlineCtx) clippedTimeoutNote() string {
 	if c == nil {
 		return ""
 	}
 	c.mu.Lock()
-	note := c.clippedNote
-	c.mu.Unlock()
-	return note
+	defer c.mu.Unlock()
+	for _, op := range c.clippedOrder {
+		if note, ok := c.clippedNotes[op]; ok && note != "" {
+			return note
+		}
+	}
+	return ""
 }
 
 // ExtendDefaultDeadline extends the VM's execution deadline (up to EffectiveMaxTimeout) when

@@ -213,7 +213,7 @@ func PublicOpName(capability string) string {
 var sideEffectOps = map[string]bool{
 	"fs.write": true, "fs.mkdir": true, "fs.rm": true, "fs.rename": true, "fs.cp": true,
 	"edit.apply": true, "edit.replace": true, "t.commit": true,
-	"sh.exec": true, "sh.checks": true, "t.verify": true, "mcp.call": true, "tools.call": true,
+	"sh.exec": true, "sh.run": true, "sh.checks": true, "t.verify": true, "mcp.call": true, "tools.call": true,
 }
 
 // IsSideEffectOp reports whether a (public) op name may have changed state outside the sandbox.
