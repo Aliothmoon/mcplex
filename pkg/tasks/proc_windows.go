@@ -3,6 +3,7 @@
 package tasks
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -65,10 +66,15 @@ type jobObjectExtendedLimitInformationStruct struct {
 	PeakJobMemoryUsed     uintptr
 }
 
-type jobObjectBasicProcessIdListStruct struct {
+type taskJobProcessIdListHeader struct {
 	NumberOfAssignedProcesses uint32
 	NumberOfProcessIdsInList  uint32
-	ProcessIdList             [256]uintptr
+}
+
+type taskProcSnapshotEntry struct {
+	pid     uint32
+	ppid    uint32
+	exeBase string
 }
 
 var sharedTaskHostDaemons = map[string]bool{
@@ -77,14 +83,17 @@ var sharedTaskHostDaemons = map[string]bool{
 	"mspdbsrv.exe": true,
 }
 
-// procHandle guards the Win32 Job HANDLE lifecycle with a mutex so Kill (TerminateJobObject)
-// and Close (CloseHandle) are strictly mutually exclusive and Close is idempotent, preventing
-// TerminateJobObject from ever racing against a closed/recycled OS handle.
+// procHandle guards the Win32 Job HANDLE and root PID pin lifecycle with a mutex so
+// Kill (TerminateJobObject) and Close (CloseHandle) are strictly mutually exclusive and
+// Close is idempotent, preventing TerminateJobObject from ever racing against a closed/recycled OS handle.
 type procHandle struct {
-	mu     sync.Mutex
-	job    syscall.Handle
-	killed bool
-	closed bool
+	mu         sync.Mutex
+	job        syscall.Handle
+	rootPID    int
+	rootHandle syscall.Handle
+	rootStart  uint64
+	killed     bool
+	closed     bool
 }
 
 func configureTaskCmd(cmd *exec.Cmd) {
@@ -99,7 +108,11 @@ func configureTaskCmd(cmd *exec.Cmd) {
 			if cmd.Process == nil {
 				return nil
 			}
-			killWindowsTree(cmd.Process.Pid)
+			pid := cmd.Process.Pid
+			if created, ok := queryTaskProcessCreationTimeByPID(pid); ok {
+				reapTaskDescendants(pid, created, true)
+			}
+			killWindowsTree(pid)
 			return cmd.Process.Kill()
 		}
 		cmd.WaitDelay = 500 * time.Millisecond
@@ -107,13 +120,20 @@ func configureTaskCmd(cmd *exec.Cmd) {
 }
 
 // attachProcessHandle binds a started child process to a Windows Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK so orphan grandchild processes
-// are cleaned up by the OS even if mcplex terminates unexpectedly.
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK and pins its root PID +
+// kernel creation time so broken-away MSIX descendants can also be reaped safely on kill or exit.
 func attachProcessHandle(cmd *exec.Cmd) *procHandle {
 	h := &procHandle{}
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return h
 	}
+	pid := cmd.Process.Pid
+	fallbackStart := taskCurrentFiletimeSlack(100 * time.Millisecond)
+	rh, created := pinTaskProcessAndQueryStart(pid, fallbackStart)
+	h.rootPID = pid
+	h.rootHandle = rh
+	h.rootStart = created
+
 	job, _, _ := procCreateJobObjectW.Call(0, 0)
 	if job == 0 {
 		return h
@@ -130,7 +150,7 @@ func attachProcessHandle(cmd *exec.Cmd) *procHandle {
 		_ = syscall.CloseHandle(syscall.Handle(job))
 		return h
 	}
-	ph, _, _ := procOpenProcess.Call(processSetQuota|processTerminate, 0, uintptr(cmd.Process.Pid))
+	ph, _, _ := procOpenProcess.Call(processSetQuota|processTerminate, 0, uintptr(pid))
 	if ph == 0 {
 		_ = syscall.CloseHandle(syscall.Handle(job))
 		return h
@@ -152,6 +172,15 @@ func attachProcessHandle(cmd *exec.Cmd) *procHandle {
 	return h
 }
 
+func (h *procHandle) rootInfo() (int, uint64) {
+	if h == nil {
+		return 0, 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.rootPID, h.rootStart
+}
+
 // Kill terminates all processes in the Win32 Job Object if still open.
 func (h *procHandle) Kill() {
 	if h == nil {
@@ -159,15 +188,15 @@ func (h *procHandle) Kill() {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.killed = true
 	if h.closed || h.job == 0 {
 		return
 	}
-	h.killed = true
 	_, _, _ = procTerminateJobObject.Call(uintptr(h.job), 1)
 }
 
 // Close releases the Win32 Job Object handle idempotently, preserving shared host daemons (`adb.exe`, etc.)
-// if the task exited normally without Kill().
+// if the task exited normally without Kill(), and reaps any broken-away non-daemon descendants.
 func (h *procHandle) Close() {
 	if h == nil {
 		return
@@ -180,8 +209,16 @@ func (h *procHandle) Close() {
 	h.closed = true
 	job := h.job
 	wasKilled := h.killed
+	rootPID := h.rootPID
+	rootStart := h.rootStart
+	rootHandle := h.rootHandle
 	h.job = 0
+	h.rootHandle = 0
 	h.mu.Unlock()
+
+	if rootHandle != 0 {
+		defer syscall.CloseHandle(rootHandle)
+	}
 
 	if job != 0 {
 		if wasKilled {
@@ -190,49 +227,82 @@ func (h *procHandle) Close() {
 			finishTaskJobPreservingHostDaemons(job)
 		}
 	}
+	if rootPID > 0 {
+		reapTaskDescendants(rootPID, rootStart, true)
+	}
+}
+
+func queryTaskJobProcessIDs(job syscall.Handle) ([]uintptr, bool) {
+	capacity := 256
+	const maxCapacity = 65536
+	ptrSize := int(unsafe.Sizeof(uintptr(0)))
+	hdrSize := int(unsafe.Sizeof(taskJobProcessIdListHeader{}))
+
+	for attempt := 0; attempt < 4; attempt++ {
+		byteLen := hdrSize + capacity*ptrSize
+		words := make([]uint64, (byteLen+7)/8)
+		var retLen uint32
+		ok, _, callErr := procQueryInformationJobObj.Call(
+			uintptr(job),
+			jobObjectBasicProcessIdList,
+			uintptr(unsafe.Pointer(&words[0])),
+			uintptr(len(words)*8),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		hdr := (*taskJobProcessIdListHeader)(unsafe.Pointer(&words[0]))
+		count := int(hdr.NumberOfProcessIdsInList)
+		maxEntries := (len(words)*8 - hdrSize) / ptrSize
+		if count > maxEntries {
+			count = maxEntries
+		}
+
+		if ok == 0 && callErr == syscall.ERROR_MORE_DATA && capacity < maxCapacity && attempt < 3 {
+			needed := int(hdr.NumberOfAssignedProcesses)
+			if needed > capacity {
+				capacity = needed + 64
+			} else {
+				capacity *= 2
+			}
+			if capacity > maxCapacity {
+				capacity = maxCapacity
+			}
+			continue
+		}
+
+		if count <= 0 {
+			return nil, ok != 0
+		}
+		raw := unsafe.Slice((*uintptr)(unsafe.Add(unsafe.Pointer(&words[0]), hdrSize)), count)
+		pids := make([]uintptr, count)
+		copy(pids, raw)
+		return pids, ok != 0
+	}
+	return nil, false
 }
 
 func finishTaskJobPreservingHostDaemons(job syscall.Handle) {
-	var list jobObjectBasicProcessIdListStruct
-	var retLen uint32
-	ok, _, _ := procQueryInformationJobObj.Call(
-		uintptr(job),
-		jobObjectBasicProcessIdList,
-		uintptr(unsafe.Pointer(&list)),
-		unsafe.Sizeof(list),
-		uintptr(unsafe.Pointer(&retLen)),
-	)
-	count := int(list.NumberOfProcessIdsInList)
-	if count > len(list.ProcessIdList) {
-		count = len(list.ProcessIdList)
-	}
-	if ok == 0 && count == 0 {
+	pids, ok := queryTaskJobProcessIDs(job)
+	if !ok && len(pids) == 0 {
+		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
 		_ = syscall.CloseHandle(job)
 		return
 	}
-	if count == 0 {
+	if len(pids) == 0 {
 		_ = syscall.CloseHandle(job)
 		return
 	}
 
 	hasDaemon := false
 	var nonDaemonHandles []syscall.Handle
-	for i := 0; i < count; i++ {
-		pid := list.ProcessIdList[i]
+	for _, pid := range pids {
 		if pid == 0 {
 			continue
 		}
-		ph, _, _ := procOpenProcess.Call(processQueryLimitedInformation|processTerminate, 0, pid)
+		ph, _, _ := procOpenProcess.Call(processQueryLimitedInformation|processTerminate|syscall.SYNCHRONIZE, 0, pid)
 		if ph == 0 {
 			continue
 		}
-		var buf [1024]uint16
-		sz := uint32(len(buf))
-		qok, _, _ := procQueryFullProcessImageW.Call(uintptr(ph), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&sz)))
-		exeBase := ""
-		if qok != 0 && sz > 0 {
-			exeBase = strings.ToLower(filepath.Base(syscall.UTF16ToString(buf[:sz])))
-		}
+		exeBase := queryTaskProcessBaseNameLower(syscall.Handle(ph))
 		if sharedTaskHostDaemons[exeBase] {
 			hasDaemon = true
 			_ = syscall.CloseHandle(syscall.Handle(ph))
@@ -244,11 +314,15 @@ func finishTaskJobPreservingHostDaemons(job syscall.Handle) {
 		for _, ph := range nonDaemonHandles {
 			_ = syscall.CloseHandle(ph)
 		}
-		_ = syscall.CloseHandle(job) // KILL_ON_JOB_CLOSE remains armed and cleans up non-daemon orphans
+		_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
+		_ = syscall.CloseHandle(job)
 		return
 	}
 	for _, ph := range nonDaemonHandles {
 		_, _, _ = procTerminateProcess.Call(uintptr(ph), 1)
+	}
+	waitTaskHandlesBounded(nonDaemonHandles, 500*time.Millisecond)
+	for _, ph := range nonDaemonHandles {
 		_ = syscall.CloseHandle(ph)
 	}
 	var disarm jobObjectExtendedLimitInformationStruct
@@ -267,14 +341,200 @@ func (h *procHandle) release() {
 }
 
 func killTaskProcessTree(cmd *exec.Cmd, h *procHandle) {
+	pid, created := h.rootInfo()
+	if pid <= 0 && cmd != nil && cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	if created == 0 && pid > 0 {
+		if ct, ok := queryTaskProcessCreationTimeByPID(pid); ok {
+			created = ct
+		}
+	}
+
+	// Reap broken-away descendants and run taskkill /T while root PID is still alive,
+	// BEFORE TerminateJobObject terminates the root process.
+	if pid > 0 {
+		reapTaskDescendants(pid, created, true)
+		killWindowsTree(pid)
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 	if h != nil {
 		h.Kill()
 	}
-	if cmd == nil || cmd.Process == nil {
+	if pid > 0 {
+		reapTaskDescendants(pid, created, true)
+	}
+}
+
+func taskFiletimeToUint64(ft syscall.Filetime) uint64 {
+	return (uint64(ft.HighDateTime) << 32) | uint64(ft.LowDateTime)
+}
+
+func taskCurrentFiletimeSlack(slack time.Duration) uint64 {
+	return taskFiletimeToUint64(syscall.NsecToFiletime(time.Now().Add(-slack).UnixNano()))
+}
+
+func queryTaskHandleCreationTime(ph syscall.Handle) (uint64, bool) {
+	var creation, exit, kernel, user syscall.Filetime
+	if err := syscall.GetProcessTimes(ph, &creation, &exit, &kernel, &user); err != nil {
+		return 0, false
+	}
+	return taskFiletimeToUint64(creation), true
+}
+
+func queryTaskProcessCreationTimeByPID(pid int) (uint64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	ph, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
+	if ph == 0 {
+		return 0, false
+	}
+	defer syscall.CloseHandle(syscall.Handle(ph))
+	return queryTaskHandleCreationTime(syscall.Handle(ph))
+}
+
+func pinTaskProcessAndQueryStart(pid int, fallbackStart uint64) (syscall.Handle, uint64) {
+	if pid <= 0 {
+		return 0, fallbackStart
+	}
+	ph, _, _ := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
+	if ph == 0 {
+		return 0, fallbackStart
+	}
+	if ct, ok := queryTaskHandleCreationTime(syscall.Handle(ph)); ok && ct > 0 {
+		return syscall.Handle(ph), ct
+	}
+	return syscall.Handle(ph), fallbackStart
+}
+
+func queryTaskProcessBaseNameLower(ph syscall.Handle) string {
+	var buf [1024]uint16
+	sz := uint32(len(buf))
+	qok, _, _ := procQueryFullProcessImageW.Call(uintptr(ph), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&sz)))
+	if qok == 0 || sz == 0 {
+		return ""
+	}
+	return strings.ToLower(filepath.Base(syscall.UTF16ToString(buf[:sz])))
+}
+
+func waitTaskHandlesBounded(handles []syscall.Handle, budget time.Duration) {
+	if len(handles) == 0 {
 		return
 	}
-	killWindowsTree(cmd.Process.Pid)
-	_ = cmd.Process.Kill()
+	deadline := time.Now().Add(budget)
+	for _, ph := range handles {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		ms := uint32(rem.Milliseconds())
+		if ms == 0 {
+			ms = 1
+		}
+		_, _ = syscall.WaitForSingleObject(ph, ms)
+	}
+}
+
+func reapTaskDescendants(rootPID int, rootStart uint64, preserveDaemons bool) {
+	if rootPID <= 0 || rootStart == 0 {
+		return
+	}
+	selfPID := uint32(os.Getpid())
+	rootU32 := uint32(rootPID)
+	parentCreation := map[uint32]uint64{rootU32: rootStart}
+	visited := map[uint32]bool{rootU32: true, selfPID: true}
+
+	var keptHandles []syscall.Handle
+	defer func() {
+		for _, ph := range keptHandles {
+			_ = syscall.CloseHandle(ph)
+		}
+	}()
+
+	for pass := 0; pass < 3; pass++ {
+		snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+		if err != nil {
+			return
+		}
+		byPPID := make(map[uint32][]taskProcSnapshotEntry)
+		var entry syscall.ProcessEntry32
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		for eErr := syscall.Process32First(snap, &entry); eErr == nil; eErr = syscall.Process32Next(snap, &entry) {
+			if entry.ProcessID == 0 || entry.ProcessID == selfPID {
+				continue
+			}
+			byPPID[entry.ParentProcessID] = append(byPPID[entry.ParentProcessID], taskProcSnapshotEntry{
+				pid:     entry.ProcessID,
+				ppid:    entry.ParentProcessID,
+				exeBase: strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:])),
+			})
+		}
+		_ = syscall.CloseHandle(snap)
+
+		queue := make([]uint32, 0, len(parentCreation))
+		for ppid := range parentCreation {
+			queue = append(queue, ppid)
+		}
+
+		var toKill []syscall.Handle
+		for len(queue) > 0 {
+			ppid := queue[0]
+			queue = queue[1:]
+			parentStart := parentCreation[ppid]
+
+			for _, child := range byPPID[ppid] {
+				if visited[child.pid] {
+					continue
+				}
+				if preserveDaemons && sharedTaskHostDaemons[child.exeBase] {
+					visited[child.pid] = true
+					continue
+				}
+				phRaw, _, _ := procOpenProcess.Call(
+					processQueryLimitedInformation|processTerminate|syscall.SYNCHRONIZE,
+					0,
+					uintptr(child.pid),
+				)
+				if phRaw == 0 {
+					visited[child.pid] = true
+					continue
+				}
+				ph := syscall.Handle(phRaw)
+				childStart, ok := queryTaskHandleCreationTime(ph)
+				if !ok || childStart < parentStart {
+					_ = syscall.CloseHandle(ph)
+					visited[child.pid] = true
+					continue
+				}
+				exeBase := queryTaskProcessBaseNameLower(ph)
+				if exeBase == "" {
+					exeBase = child.exeBase
+				}
+				if preserveDaemons && sharedTaskHostDaemons[exeBase] {
+					_ = syscall.CloseHandle(ph)
+					visited[child.pid] = true
+					continue
+				}
+
+				visited[child.pid] = true
+				parentCreation[child.pid] = childStart
+				queue = append(queue, child.pid)
+				toKill = append(toKill, ph)
+			}
+		}
+
+		if len(toKill) == 0 {
+			return
+		}
+		for _, ph := range toKill {
+			_, _, _ = procTerminateProcess.Call(uintptr(ph), 1)
+			keptHandles = append(keptHandles, ph)
+		}
+		waitTaskHandlesBounded(toKill, 500*time.Millisecond)
+	}
 }
 
 func killWindowsTree(pid int) {

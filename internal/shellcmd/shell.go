@@ -35,7 +35,7 @@ func DefaultShellName() string {
 	if runtime.GOOS != "windows" {
 		return "sh"
 	}
-	if _, err := exec.LookPath("pwsh"); err == nil {
+	if _, err := findPwsh(); err == nil {
 		return "pwsh"
 	}
 	return "cmd"
@@ -49,7 +49,7 @@ func Resolve(name string) (exe string, args []string, dialect string, err error)
 	}
 	switch strings.ToLower(name) {
 	case "pwsh":
-		p, lookErr := exec.LookPath("pwsh")
+		p, lookErr := findPwsh()
 		if lookErr != nil {
 			return "", nil, "", &Error{NotFound: true, Msg: "pwsh: command not found"}
 		}
@@ -97,6 +97,72 @@ func BuildCommand(ctx context.Context, name, cmdLine string) (*exec.Cmd, error) 
 // BuildResolvedCommand constructs an *exec.Cmd from an already-resolved (exe, args, dialect) tuple.
 func BuildResolvedCommand(ctx context.Context, exe string, args []string, dialect, cmdLine string) *exec.Cmd {
 	return buildPlatformCommand(ctx, exe, args, dialect, cmdLine)
+}
+
+// IsWindowsAppsAlias reports whether p points to a Microsoft Store / MSIX App Execution Alias
+// or package binary under a WindowsApps directory (e.g. %LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe),
+// whose child processes silently break out of nested Windows Job Objects.
+func IsWindowsAppsAlias(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(filepath.Clean(p), "/", `\`))
+	return strings.Contains(norm, `\windowsapps\`)
+}
+
+// findPwsh resolves PowerShell 7 (`pwsh`). On Windows, if exec.LookPath("pwsh") resolves to an
+// MSIX WindowsApps alias, prefer a standalone non-WindowsApps `pwsh.exe` from PATH or standard
+// %ProgramFiles%\PowerShell\7\pwsh.exe install paths, falling back to the MSIX alias if none exists.
+func findPwsh() (string, error) {
+	p, err := exec.LookPath("pwsh")
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" || !IsWindowsAppsAlias(p) {
+		return p, nil
+	}
+	return findWindowsPwsh(
+		os.Getenv("PATH"),
+		[]string{
+			os.Getenv("ProgramFiles"),
+			os.Getenv("ProgramW6432"),
+			os.Getenv("ProgramFiles(x86)"),
+		},
+		p,
+	), nil
+}
+
+func findWindowsPwsh(pathEnv string, programFilesDirs []string, fallback string) string {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		dir = strings.Trim(strings.TrimSpace(dir), `"`)
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "pwsh.exe")
+		if IsWindowsAppsAlias(cand) {
+			continue
+		}
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	seen := map[string]bool{}
+	for _, root := range programFilesDirs {
+		root = strings.Trim(strings.TrimSpace(root), `"`)
+		if root == "" {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(root))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cand := filepath.Join(root, "PowerShell", "7", "pwsh.exe")
+		if IsWindowsAppsAlias(cand) {
+			continue
+		}
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return fallback
 }
 
 // IsWSLSystemBash reports whether p points to the Windows WSL bash.exe launcher (e.g. C:\Windows\System32\bash.exe),

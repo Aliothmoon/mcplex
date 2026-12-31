@@ -80,6 +80,71 @@ func TestGitForWindowsShellLayoutDiscovery(t *testing.T) {
 	}
 }
 
+func TestIsWindowsAppsAlias(t *testing.T) {
+	aliases := []string{
+		`C:\Users\user\AppData\Local\Microsoft\WindowsApps\pwsh.exe`,
+		`c:/users/user/appdata/local/microsoft/windowsapps/pwsh.exe`,
+		`C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.0.0_x64__8wekyb3d8bbwe\pwsh.exe`,
+	}
+	for _, p := range aliases {
+		if !IsWindowsAppsAlias(p) {
+			t.Errorf("expected %q to be recognized as WindowsApps alias/package", p)
+		}
+	}
+
+	standalone := []string{
+		`C:\Program Files\PowerShell\7\pwsh.exe`,
+		`C:\Program Files (x86)\PowerShell\7\pwsh.exe`,
+		`C:\tools\pwsh\pwsh.exe`,
+		`/usr/local/bin/pwsh`,
+	}
+	for _, p := range standalone {
+		if IsWindowsAppsAlias(p) {
+			t.Errorf("expected %q NOT to be treated as WindowsApps alias", p)
+		}
+	}
+}
+
+func TestFindWindowsPwshPrefersStandaloneOverMSIX(t *testing.T) {
+	root := t.TempDir()
+	winAppsDir := filepath.Join(root, "AppData", "Local", "Microsoft", "WindowsApps")
+	standalonePathDir := filepath.Join(root, "tools", "pwsh")
+	progFilesDir := filepath.Join(root, "ProgramFiles")
+	progFilesPwshDir := filepath.Join(progFilesDir, "PowerShell", "7")
+
+	for _, d := range []string{winAppsDir, standalonePathDir, progFilesPwshDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	msixStub := filepath.Join(winAppsDir, "pwsh.exe")
+	pathStandalone := filepath.Join(standalonePathDir, "pwsh.exe")
+	progFilesStandalone := filepath.Join(progFilesPwshDir, "pwsh.exe")
+	for _, f := range []string{msixStub, pathStandalone, progFilesStandalone} {
+		if err := os.WriteFile(f, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Prefer a non-WindowsApps pwsh.exe later on PATH over an earlier WindowsApps stub.
+	pathWithStandalone := strings.Join([]string{winAppsDir, standalonePathDir}, string(os.PathListSeparator))
+	if got := findWindowsPwsh(pathWithStandalone, []string{progFilesDir}, msixStub); got != pathStandalone {
+		t.Fatalf("expected standalone PATH pwsh %q, got %q", pathStandalone, got)
+	}
+
+	// 2. When PATH only has WindowsApps stub, prefer %ProgramFiles%\PowerShell\7\pwsh.exe.
+	if got := findWindowsPwsh(winAppsDir, []string{progFilesDir}, msixStub); got != progFilesStandalone {
+		t.Fatalf("expected ProgramFiles pwsh %q, got %q", progFilesStandalone, got)
+	}
+
+	// 3. Fall back to MSIX stub when no standalone install exists.
+	emptyProgFiles := t.TempDir()
+	if got := findWindowsPwsh(winAppsDir, []string{emptyProgFiles}, msixStub); got != msixStub {
+		t.Fatalf("expected fallback to MSIX stub %q, got %q", msixStub, got)
+	}
+}
+
 func TestWindowsCmdBuildCommandPreservesQuotesWithoutBackslashEscaping(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		_, _, _, err := Resolve("cmd")

@@ -7,7 +7,24 @@ import (
 	"testing"
 )
 
+func isolatePolicyHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	t.Setenv("PLUGIN_DATA", "")
+	t.Setenv("PLUGIN_ROOT", "")
+	t.Setenv("AGY_PTC_STRICT_WORKSPACE", "")
+	t.Setenv("MCPLEX_STRICT_WORKSPACE", "")
+	t.Setenv("AGY_PTC_TRUST_WORKSPACE_MCP", "")
+	t.Setenv("MCPLEX_TRUST_WORKSPACE_MCP", "")
+	return home
+}
+
 func TestPolicyWorkspaceConfinementAndGitGuard(t *testing.T) {
+	isolatePolicyHome(t)
 	ws := t.TempDir()
 	outside := t.TempDir()
 
@@ -38,6 +55,7 @@ func TestPolicyWorkspaceConfinementAndGitGuard(t *testing.T) {
 }
 
 func TestPolicySettingsPrecedenceAndDestructiveCommands(t *testing.T) {
+	isolatePolicyHome(t)
 	ws := t.TempDir()
 	eng := NewEngine(ws)
 	eng.LoadSettingsJSON([]byte(`{"allowNonWorkspaceAccess": false}`))
@@ -76,6 +94,7 @@ func TestPolicySettingsPrecedenceAndDestructiveCommands(t *testing.T) {
 }
 
 func TestPolicyDesktopPluginDataPolicyOverride(t *testing.T) {
+	isolatePolicyHome(t)
 	ws := t.TempDir()
 	outside := t.TempDir()
 	pluginData := t.TempDir()
@@ -101,6 +120,7 @@ func TestPolicyDesktopPluginDataPolicyOverride(t *testing.T) {
 }
 
 func TestPolicyCommandPrivEscQuoteAwareness(t *testing.T) {
+	isolatePolicyHome(t)
 	eng := NewEngine(t.TempDir())
 
 	allowed := []string{
@@ -140,6 +160,7 @@ func TestPolicyCommandPrivEscQuoteAwareness(t *testing.T) {
 }
 
 func TestPowerRebootGuardAllowsGrepPatternsAndBlocksRealReboots(t *testing.T) {
+	isolatePolicyHome(t)
 	eng := NewEngine(t.TempDir())
 
 	mustAllow := []string{
