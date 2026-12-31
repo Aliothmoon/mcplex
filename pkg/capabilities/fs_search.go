@@ -382,36 +382,43 @@ func readGzippedText(absPath, targetPath string, startLine, endLine, limit, tail
 }
 
 func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
+	readFn := func(_ context.Context, args []any) (any, error) {
+		targetPath, opts, err := parsePathAndOpts(args)
+		if err != nil {
+			return nil, err
+		}
+		resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+		if err != nil {
+			return nil, err
+		}
+		text, warn, err := b.readTextCore(env.Cwd, resolvedTarget, opts)
+		if err == nil && warn != "" {
+			env.AddWarning(warn)
+		}
+		if err == nil && b.Events.Active() {
+			absRead := resolvedTarget
+			if !filepath.IsAbs(absRead) {
+				absRead = filepath.Join(env.Cwd, absRead)
+			}
+			emitFileRead(b.Events, b.SessionID, b.RunID, "fs.read", env.Cwd, relDisplayPath(env.Cwd, absRead), filepath.Clean(absRead), formatReadOptsSummary(opts, len(text)), text)
+		}
+		return text, err
+	}
 	fsAsync := map[string]sandbox.AsyncHostFunc{
-		"read": func(_ context.Context, args []any) (any, error) {
-			targetPath, opts, err := parsePathAndOpts(args)
-			if err != nil {
-				return nil, err
-			}
-			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
-			if err != nil {
-				return nil, err
-			}
-			text, warn, err := b.readTextCore(env.Cwd, resolvedTarget, opts)
-			if err == nil && warn != "" {
-				env.AddWarning(warn)
-			}
-			if err == nil && b.Events.Active() {
-				absRead := resolvedTarget
-				if !filepath.IsAbs(absRead) {
-					absRead = filepath.Join(env.Cwd, absRead)
-				}
-				emitFileRead(b.Events, b.SessionID, b.RunID, "fs.read", env.Cwd, relDisplayPath(env.Cwd, absRead), filepath.Clean(absRead), formatReadOptsSummary(opts, len(text)), text)
-			}
-			return text, err
-		},
+		"read": readFn,
 		// fs.cat(paths, opts?) reads many files in parallel like `cat a b c`: unreadable files don't abort the call;
 		// they map to null and are listed once under Warnings. Returns { [path]: text | null } in input order.
-		"cat": func(_ context.Context, args []any) (any, error) {
-			if len(args) == 0 || args[0] == nil {
-				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "pass an array of paths")
+		// fs.cat("one path") is fs.read: it returns the text itself.
+		"cat": func(ctx context.Context, args []any) (any, error) {
+			if len(args) > 0 {
+				if _, single := args[0].(string); single {
+					return readFn(ctx, args)
+				}
 			}
-			paths := extractStringSlice(args[0])
+			paths, ok := pathListArg(args)
+			if !ok {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "pass a path or an array of paths")
+			}
 			var opts map[string]any
 			if len(args) > 1 {
 				opts, _ = args[1].(map[string]any)
@@ -511,33 +518,34 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 				"bytes": len(content),
 			}, nil
 		},
+		// fs.stat(path) -> stat; fs.stat(paths[]) -> { [path]: stat | null } in 1 call (null = missing).
 		"stat": func(_ context.Context, args []any) (any, error) {
-			targetPath, opts, err := parsePathAndOpts(args)
-			if err != nil {
-				return nil, err
+			paths, isList := pathListArg(args)
+			if !isList {
+				targetPath, opts, err := parsePathAndOpts(args)
+				if err != nil {
+					return nil, err
+				}
+				return b.statPath(env, targetPath, opts)
 			}
-			if strings.TrimSpace(targetPath) == "" && firstString(opts, "workspace", "ws") == "" {
-				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+			if len(paths) > maxStatPaths {
+				return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "max %d paths per call (got %d)", maxStatPaths, len(paths))
 			}
-			resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
-			if err != nil {
-				return nil, err
+			opts := optsAt(args, 1)
+			out := &sandbox.OrderedMap{Keys: paths, Vals: make([]any, len(paths))}
+			var failed []string
+			for i, p := range paths {
+				st, err := b.statPath(env, p, opts)
+				if err == nil {
+					out.Vals[i] = st
+				} else if !errors.Is(err, os.ErrNotExist) {
+					failed = append(failed, p+" ("+catFailReason(err)+")")
+				}
 			}
-			absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
-			if err != nil {
-				return nil, err
+			if len(failed) > 0 {
+				env.AddWarning("fs.stat: null for " + joinLimited(failed, 8))
 			}
-			info, err := os.Stat(absPath)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{
-				"path":    relDisplayPath(env.Cwd, absPath),
-				"size":    info.Size(),
-				"isDir":   info.IsDir(),
-				"modTime": info.ModTime().UTC().Format("2006-01-02T15:04:05Z"),
-				"mtimeMs": info.ModTime().UnixMilli(),
-			}, nil
+			return out, nil
 		},
 		"list": func(_ context.Context, args []any) (any, error) {
 			targetPath := "."
@@ -579,18 +587,20 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 					continue
 				}
 				info, _ := e.Info()
-				var sz int64
+				var sz, mtimeMs int64
 				if info != nil {
 					sz = info.Size()
+					mtimeMs = info.ModTime().UnixMilli()
 				}
 				name := e.Name()
 				if e.IsDir() {
 					name += "/" // same convention as the string form
 				}
 				items = append(items, map[string]any{
-					"name":  name,
-					"isDir": e.IsDir(),
-					"size":  sz,
+					"name":    name,
+					"isDir":   e.IsDir(),
+					"size":    sz,
+					"mtimeMs": mtimeMs,
 				})
 			}
 			if detail {
@@ -829,6 +839,7 @@ func (b *FSSearchBinder) Bind(env *sandbox.ExecutionEnv) error {
 
 const (
 	maxCatFiles         = 200
+	maxStatPaths        = 1000
 	maxContextLines     = 50
 	defaultRgMaxResults = 100
 	treeMaxItems        = 300
@@ -2005,8 +2016,13 @@ func (cg *compiledGlob) Match(relSlash string) bool {
 	base := path.Base(relSlash)
 	for _, p := range cg.parts {
 		if !p.hasSlash {
-			if ok, _ := path.Match(p.raw, base); ok {
+			if p.re != nil && p.re.MatchString(base) {
 				return true
+			}
+			if strings.Contains(p.raw, `\`) { // backslash escapes
+				if ok, _ := path.Match(p.raw, base); ok {
+					return true
+				}
 			}
 		}
 		if p.re != nil && p.re.MatchString(relSlash) {
@@ -2062,35 +2078,82 @@ func expandBraces(pat string) []string {
 	return out
 }
 
+// compileSingleGlobRegex compiles a glob where `[...]` matches either as a character class (`[ab]`, `[!a]`, `[0-9]`)
+// or literally, so both `src/[ab]*.go` and Next.js routes such as `app/[id]/page.tsx` work.
 func compileSingleGlobRegex(pat string) (*regexp.Regexp, error) {
-	var regexStr strings.Builder
-	regexStr.WriteByte('^')
+	literal, _ := globRegexBody(pat, false)
+	if class, hasClass := globRegexBody(pat, true); hasClass {
+		if re, err := regexp.Compile("^(?:" + literal + "|" + class + ")$"); err == nil {
+			return re, nil
+		}
+	}
+	return regexp.Compile("^(?:" + literal + ")$")
+}
+
+func globRegexBody(pat string, classes bool) (body string, hasClass bool) {
+	var b strings.Builder
 	for i := 0; i < len(pat); i++ {
 		c := pat[i]
 		switch c {
 		case '*':
 			if i+1 < len(pat) && pat[i+1] == '*' {
 				if i+2 < len(pat) && pat[i+2] == '/' {
-					regexStr.WriteString("(?:.*/)?")
+					b.WriteString("(?:.*/)?")
 					i += 2
 				} else {
-					regexStr.WriteString(".*")
+					b.WriteString(".*")
 					i++
 				}
 			} else {
-				regexStr.WriteString("[^/]*")
+				b.WriteString("[^/]*")
 			}
 		case '?':
-			regexStr.WriteString("[^/]")
-		case '.', '+', '(', ')', '|', '^', '$', '[', ']', '\\':
-			regexStr.WriteByte('\\')
-			regexStr.WriteByte(c)
+			b.WriteString("[^/]")
+		case '[':
+			if classes {
+				if class, end := globClass(pat, i); end > 0 {
+					b.WriteString(class)
+					i = end
+					hasClass = true
+					continue
+				}
+			}
+			b.WriteString(`\[`)
+		case '.', '+', '(', ')', '|', '^', '$', ']', '{', '}', '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
 		default:
-			regexStr.WriteByte(c)
+			b.WriteByte(c)
 		}
 	}
-	regexStr.WriteByte('$')
-	return regexp.Compile(regexStr.String())
+	return b.String(), hasClass
+}
+
+// globClass translates the class opening at pat[i] and returns the index of its `]`, or 0 when it is not a class.
+// A class never matches "/".
+func globClass(pat string, i int) (string, int) {
+	j := i + 1
+	var b strings.Builder
+	b.WriteByte('[')
+	if j < len(pat) && (pat[j] == '!' || pat[j] == '^') {
+		b.WriteString("^/")
+		j++
+	}
+	for first := true; j < len(pat); j, first = j+1, false {
+		switch c := pat[j]; {
+		case c == ']' && !first:
+			b.WriteByte(']')
+			return b.String(), j
+		case c == '/':
+			return "", 0
+		case c == '[' || c == ']' || c == '^' || c == '\\' || c == '&' || c == '~':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return "", 0
 }
 
 func buildTreeList(pol *policy.Engine, workspaceCwd, root string, maxDepth, maxItems int) []string {
@@ -2250,6 +2313,43 @@ func readBoundedLineRange(absPath, targetPath string, startLine, endLine, limit 
 		return "", nil
 	}
 	return strings.Join(selected, "\n"), nil
+}
+
+// pathListArg returns args[0] as a path list when it is an array.
+func pathListArg(args []any) ([]string, bool) {
+	if len(args) == 0 {
+		return nil, false
+	}
+	switch args[0].(type) {
+	case []any, []string:
+		return extractStringSlice(args[0]), true
+	}
+	return nil, false
+}
+
+func (b *FSSearchBinder) statPath(env *sandbox.ExecutionEnv, targetPath string, opts map[string]any) (map[string]any, error) {
+	if strings.TrimSpace(targetPath) == "" && firstString(opts, "workspace", "ws") == "" {
+		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "argument 'path' must be a non-empty string")
+	}
+	resolvedTarget, err := resolvePathInEnv(env, targetPath, opts)
+	if err != nil {
+		return nil, err
+	}
+	absPath, err := b.Policy.ResolveAndCheckRead(env.Cwd, resolvedTarget)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"path":    relDisplayPath(env.Cwd, absPath),
+		"size":    info.Size(),
+		"isDir":   info.IsDir(),
+		"modTime": info.ModTime().UTC().Format("2006-01-02T15:04:05Z"),
+		"mtimeMs": info.ModTime().UnixMilli(),
+	}, nil
 }
 
 // catFailReason is a short per-file reason for fs.cat warnings.

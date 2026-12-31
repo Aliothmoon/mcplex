@@ -162,17 +162,24 @@ func readLineRangeDirect(absPath, targetPath string, fileSize int64, startLine, 
 	}
 	defer f.Close()
 
-	sniff := make([]byte, 512)
-	sn, sniffErr := f.Read(sniff)
-	if sniffErr != nil && !errors.Is(sniffErr, io.EOF) {
-		return nil, sniffErr
-	}
-	if sn > 0 && looksBinaryBytes(sniff[:sn]) {
-		detected := http.DetectContentType(sniff[:sn])
-		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s appears to be binary (%s, %s); use exec with fs.bytes/fs.hash", targetPath, detected, formatHumanBytes(fileSize))
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	src, isUTF16, err := openUTF16StreamReader(f)
+	if err != nil {
 		return nil, err
+	}
+	if !isUTF16 {
+		sniff := make([]byte, 512)
+		sn, sniffErr := f.Read(sniff)
+		if sniffErr != nil && !errors.Is(sniffErr, io.EOF) {
+			return nil, sniffErr
+		}
+		if sn > 0 && looksBinaryBytes(sniff[:sn]) {
+			detected := http.DetectContentType(sniff[:sn])
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s appears to be binary (%s, %s); use exec with fs.bytes/fs.hash", targetPath, detected, formatHumanBytes(fileSize))
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		src = f
 	}
 
 	s := maxInt(1, startLine)
@@ -184,7 +191,7 @@ func readLineRangeDirect(absPath, targetPath string, fileSize int64, startLine, 
 		return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "invalid range: startLine (%d) > endLine (%d)", s, e)
 	}
 
-	reader := bufio.NewReaderSize(f, 64*1024)
+	reader := bufio.NewReaderSize(src, 64*1024)
 	var rangeBuf strings.Builder
 	totalLines := 0
 	firstShown := 0
@@ -197,6 +204,9 @@ func readLineRangeDirect(absPath, targetPath string, fileSize int64, startLine, 
 		rawLine, readErr := reader.ReadBytes('\n')
 		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
 			break
+		}
+		if errors.Is(readErr, errUTF16Binary) {
+			return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s appears to be binary (%s); use exec with fs.bytes/fs.hash", targetPath, formatHumanBytes(fileSize))
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, readErr

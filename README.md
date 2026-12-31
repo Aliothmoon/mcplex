@@ -124,7 +124,7 @@ By default, `mcplex serve` runs with `--tools all` and exposes **5 orthogonal to
 | `sh` | Policy-checked `exec`, `run` (no shell quoting), `checks` (concurrent check pool returning `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`) |
 | `tasks` | Background task & daemon orchestration from inside scripts: `spawn`, `list`, `status`, `logs`, `wait` (`expect` regex), `input`, `kill`, `killAll` |
 | `workspaces` | Multi-workspace registry: `primary`, `paths`, `list()`, `get(name)`, `path(name, ...rel)`; pass `{ workspace }` / `{ workspaces: [...] \| "all" }` or `@alias/rel` across `fs`/`search`/`ast`/`edit`/`tx`/`git`/`sh`/`tasks` (supports `:ro` read-only mounts) |
-| `state` | Sync `get`, `set`, `delete`, `keys`, `clear`, isolated `ns(name)` handles (plus `exec` `namespace` / `sessionKey` param; `2,228,224 B` / `~2.1 MiB` per key, `8 MiB` workspace cap), and fence-safe key-bound `page(key, n, size?)` |
+| `state` | Sync `get`, `set`, `delete`, `keys`, `clear`, isolated `ns(name)` handles (plus `exec` `namespace` / `sessionKey` param; `2,228,224 B` / `~2.1 MiB` per key, `8 MiB` per namespace), and fence-safe key-bound `page(key, n, size?)` |
 | `tools` & `mcp` | Built-in + active live `tools/list` discovery and pooled stdio/HTTP proxy for downstream MCP servers (`mcp.<server>.<tool>(args)`) |
 
 ### Multi-Workspace Support (`--workspace` / `-w` & MCP `roots`)

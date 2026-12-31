@@ -33,7 +33,7 @@ var docTopics = []DocTopic{
 ### Core Rules for ` + "`exec`" + `
 - Write a **top-level ` + "`async`" + ` TypeScript body** (` + "`await`" + `, ` + "`print()`/`console.log()`" + `, ` + "`return`" + ` work directly; do **not** wrap in ` + "`async function main() {}`" + `).
 - Put multiline replacement text/templates in ` + "`payloads: { key: \"...\" }`" + ` and reference ` + "`P.key`" + ` / ` + "`payloads.key`" + ` to avoid JSON escaping issues.
-- Parallelize independent calls with ` + "`await Promise.all([...])`" + ` — every async host op runs in its own Go goroutine in true parallel. Each exec is capped at **400 host calls** (including ` + "`state.*`" + `); batch with ` + "`fs.tree`" + ` / ` + "`fs.cat`" + ` / ` + "`ast.outlines`" + ` / ` + "`sh.checks`" + ` instead of per-item loops.
+- Parallelize independent calls with ` + "`await Promise.all([...])`" + ` — every async host op runs in its own Go goroutine in true parallel. Each exec is capped at **400 host calls** (` + "`state.*`" + ` not counted); batch with ` + "`fs.tree`" + ` / ` + "`fs.cat`" + ` / ` + "`ast.outlines`" + ` / ` + "`sh.checks`" + ` instead of per-item loops.
 - Always call ` + "`await t.commit()`" + ` to keep transaction edits; uncommitted ` + "`tx`" + ` auto-rolls back when the script exits.
 - For multiline diffs/logs/code, prefer ` + "`print(...)`" + ` without ` + "`return`" + ` (raw unescaped output); use ` + "`return { ... }`" + ` for compact JSON objects.
 - Oversized output auto-spills in memory to ` + "`state.get('__result_N')`" + ` (` + "`'__last_result'`" + ` aliases latest). Page with ` + "`print(state.page('__result_N', 2))`" + ` (` + "`-1`" + ` = last page).`,
@@ -44,13 +44,13 @@ var docTopics = []DocTopic{
 		Summary: "read, cat, write, exists [sync], bytes, hash, stat, list, tree, mkdir, rm, rename, cp",
 		Aliases: []string{"file", "files", "read", "write", "hash", "tree"},
 		Body: `- ` + "`await fs.read(path, { startLine?, endLine?, limit?, tail?, lineNumbers?, maxBytes?, encoding? }) -> string`" + ` (2 MB default, ` + "`maxBytes`" + ` up to 16 MB; ` + "`tail: N`" + ` reads last N lines of any file size; ` + "`.gz`" + ` text files auto-decompressed)
-- ` + "`await fs.cat(paths, opts?) -> { [path]: string | null }`" + ` (parallel multi-read; failed paths return ` + "`null`" + ` + warning)
+- ` + "`await fs.cat(paths[], opts?) -> { [path]: string | null }`" + ` (parallel multi-read; failed paths return ` + "`null`" + ` + warning); ` + "`fs.cat(\"path\")`" + ` returns the text
 - ` + "`await fs.write(path, content, { eol?: \"lf\" | \"crlf\" })`" + ` (preserves existing EOL style by default; new ` + "`.bat`/`.cmd`" + ` -> CRLF)
 - ` + "`fs.exists(path) -> boolean`" + ` (**sync**, no ` + "`await`" + ` needed)
 - ` + "`await fs.bytes(path, { offset?, length? }) -> Buffer`" + ` (negative offset = from end; ` + "`<= 2 MB`" + `)
 - ` + "`await fs.hash(path, algoOrOpts?) -> string`" + ` (streams any size; ` + "`sha256`" + ` default, also ` + "`sha512`/`sha1`/`md5`" + `; encoding ` + "`hex`/`base64`/`base64url`" + `)
-- ` + "`await fs.stat(path)`" + ` · ` + "`await fs.list(path, { detail?, limit? }) -> string[]`" + ` (dirs end with ` + "`/`" + `) · ` + "`await fs.tree(path, depth?) -> string[]`" + `
-- ` + "`await fs.mkdir(path)`" + ` (` + "`-p`" + `) · ` + "`await fs.rm(path, { force? })`" + ` (file/empty dir) · ` + "`await fs.rename(from, to)`" + ` · ` + "`await fs.cp(from, to, { recursive? })`" + ` (immediate, not transactional)
+- ` + "`await fs.stat(path)`" + ` · ` + "`await fs.stat(paths[]) -> { [path]: stat | null }`" + ` (1 call, ` + "`null`" + ` = missing) · ` + "`await fs.list(path, { detail?, limit? }) -> string[]`" + ` (dirs end with ` + "`/`" + `) · ` + "`await fs.tree(path, depth?) -> string[]`" + `
+- ` + "`await fs.mkdir(path)`" + ` (` + "`-p`" + `) · ` + "`await fs.rm(path, { force?, recursive? })`" + ` (file/empty dir; ` + "`recursive`" + ` only below the OS temp dir) · ` + "`await fs.rename(from, to)`" + ` · ` + "`await fs.cp(from, to, { recursive? })`" + ` (immediate, not transactional)
 
 Example:
 ` + "```ts\nconst [pkg, files] = await Promise.all([fs.read(\"package.json\"), fs.list(\"src\", { detail: true })]);\nprint(files.map(f => `${f.name} (${f.size}B)`).join(\"\\n\"));\n```",
@@ -64,7 +64,7 @@ Example:
   - Default: ` + "`Array<{ file, line, column, text, match, before?, after? }>`" + `
   - ` + "`{ filesOnly: true }`" + ` -> ` + "`string[]`" + `; ` + "`{ count: true }`" + ` -> ` + "`{ [file]: n }`" + `
   - In JS strings escape regex backslashes as ` + "`\\\\`" + ` (e.g. ` + "`\"foo\\\\(\"`" + `) or pass ` + "`{ literal: true }`" + `.
-- ` + "`await search.glob(pattern, { path?, maxResults?, detail? }) -> string[]`" + ` (` + "`{ detail: true }`" + ` -> ` + "`Array<{ path, size, mtimeMs }>`" + `; use ` + "`*`" + `, ` + "`**`" + `, and ` + "`{a,b}`" + ` — not regex ` + "`|`" + `)
+- ` + "`await search.glob(pattern, { path?, maxResults?, detail? }) -> string[]`" + ` (` + "`{ detail: true }`" + ` -> ` + "`Array<{ path, size, mtimeMs }>`" + `; use ` + "`*`" + `, ` + "`**`" + `, ` + "`{a,b}`" + `, and ` + "`[ab]`" + `/` + "`[!a]`" + ` (also literal ` + "`[id]`" + `) — not regex ` + "`|`" + `)
 
 Example:
 ` + "```ts\nconst hits = await search.rg(\"VerifyToken\", { glob: \"*.go\", contextLines: 2 });\nprint(hits.map(h => `${h.file}:${h.line}: ${h.text}`).join(\"\\n\"));\n```",
@@ -131,7 +131,7 @@ Example:
   - ` + "`sh.shell`" + ` reports the active default shell dialect; default timeout is 15s with process-tree / Job Object kill.
   - ` + "`compact: true`" + ` keeps only summary/failure lines — omit it when you need full stdout.
 - ` + "`await sh.run(file, args?, { cwd?, env?, stdin?, timeoutMs? }) -> { ok, exitCode, timedOut, stdout, stderr, durationMs }`" + ` (direct argv execution, zero shell quoting issues).
-- ` + "`await sh.checks(commands, { cwd?, concurrency?, timeoutSec?, compact? })`" + ` -> ` + "`{ ok, summary, results: [{ name, command, cwd?, ok, exitCode, timedOut, durationMs, output }], failures? }`" + ` (max 12 commands per call; ` + "`compact`" + ` defaults to ` + "`true`" + ` — pass ` + "`compact: false`" + ` for full output; ` + "`commands`" + ` accepts strings or ` + "`{ cmd, cwd?, name?, timeoutMs? }`" + `; same shape for ` + "`t.verify`" + `).`,
+- ` + "`await sh.checks(commands, { cwd?, concurrency?, timeoutSec?, compact? })`" + ` -> ` + "`{ ok, summary, results: [{ name, command, cwd?, ok, exitCode, timedOut, durationMs, output }], failures? }`" + ` (max 32 commands per call; ` + "`compact`" + ` defaults to ` + "`true`" + ` — pass ` + "`compact: false`" + ` for full output; ` + "`commands`" + ` accepts strings or ` + "`{ cmd, cwd?, name?, timeoutMs? }`" + `; same shape for ` + "`t.verify`" + `).`,
 	},
 	{
 		ID:      "git",
@@ -166,9 +166,9 @@ Example (start dev server and wait for ready):
 		Title:   "state — Session Memory, Namespaces & Auto-Spill Paging",
 		Summary: "Sync state.get/set/delete/keys/clear, state.ns(name) isolation, and state.page(key, n, size?)",
 		Aliases: []string{"page", "paging", "spill", "memory", "session", "namespace", "ns"},
-		Body: `- All ` + "`state.*`" + ` calls are **synchronous** (no ` + "`await`" + ` needed) and persist across turns per workspace (` + "`2,228,224 B` (~2.1 MiB) per key, `8 MiB` total" + `):
+		Body: `- All ` + "`state.*`" + ` calls are **synchronous** (no ` + "`await`" + ` needed) and persist across turns per workspace (` + "`2,228,224 B` (~2.1 MiB) per key, `8 MiB` per namespace" + `):
   - ` + "`state.set(key, val)`" + ` · ` + "`state.get(key)`" + ` · ` + "`state.delete(key)`" + ` · ` + "`state.keys()`" + ` · ` + "`state.clear()`" + `
-- **Multi-agent namespace isolation**: Ordinary ` + "`state.*`" + ` keys are shared per workspace by default. When running concurrent subagents or swarm workers on the same workspace, pass ` + "`namespace`" + ` on ` + "`exec`" + ` or use ` + "`const ns = state.ns(\"worker-a\"); ns.set(\"entries\", ...)`" + ` so workers never overwrite each other's keys or wipe them with ` + "`clear()`" + `.
+- **Multi-agent namespace isolation**: Ordinary ` + "`state.*`" + ` keys are shared per workspace by default. When running concurrent subagents or swarm workers on the same workspace, pass ` + "`namespace`" + ` on ` + "`exec`" + ` or use ` + "`const ns = state.ns(\"worker-a\"); ns.set(\"entries\", ...)`" + ` so workers never overwrite, evict or ` + "`clear()`" + ` each other's keys. ` + "`namespace`" + ` on ` + "`exec`" + ` also isolates ` + "`__result_N`" + ` spills; page them with the same ` + "`namespace`" + `.
 - **Auto-spill paging**: When an ` + "`exec`" + ` response exceeds the inline byte cap, the full text is saved in memory under ` + "`'__result_N'`" + ` (` + "`'__last_result'`" + ` aliases the latest spill).
   - Read next page cleanly on line boundaries: ` + "`print(state.page('__result_N', 2))`" + ` (` + "`-1`" + ` = last page; optional 3rd arg ` + "`size`" + `).
   - Prefer explicit ` + "`'__result_N'`" + ` over ` + "`'__last_result'`" + ` when running concurrent ` + "`exec`" + ` calls.`,

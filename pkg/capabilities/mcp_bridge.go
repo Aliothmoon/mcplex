@@ -1689,7 +1689,7 @@ func builtinDescriptors() []ToolDescriptor {
 		{Ref: "git.diff", Provider: "git", Name: "diff", Description: "Read-only git diff output"},
 		{Ref: "git.log", Provider: "git", Name: "log", Description: "Read-only git commit log"},
 		{Ref: "sh.exec", Provider: "sh", Name: "exec", Description: "Execute a policy-checked shell command with timeout and ANSI cleanup"},
-		{Ref: "sh.checks", Provider: "sh", Name: "checks", Description: "Run up to 12 commands concurrently -> { ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }"},
+		{Ref: "sh.checks", Provider: "sh", Name: "checks", Description: "Run up to 32 commands concurrently -> { ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }"},
 		{Ref: "state.get", Provider: "state", Name: "get", Description: "Read a value persisted across PTC turns in this workspace session"},
 		{Ref: "state.set", Provider: "state", Name: "set", Description: "Persist a JSON value across PTC turns in this workspace session"},
 		{Ref: "state.page", Provider: "state", Name: "page", Description: "Read a line-aligned page of a spilled or stored value (state.page(key, n, size?) or state.page(n))"},

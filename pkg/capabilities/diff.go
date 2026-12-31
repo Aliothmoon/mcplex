@@ -58,7 +58,7 @@ func gitDiff(files []diffFile) (string, error) {
 				return "", err
 			}
 			if side.exists {
-				if err := os.WriteFile(p, lf(side.data), 0o644); err != nil {
+				if err := os.WriteFile(p, lf(displayText(side.data)), 0o644); err != nil {
 					return "", err
 				}
 			}

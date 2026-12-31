@@ -38,6 +38,7 @@ type StatsSummary struct {
 	CleanSuccesses      int              `json:"cleanSuccesses"`
 	PartialCaught       int              `json:"partialCaught"`
 	HardErrors          int              `json:"hardErrors"`
+	Canceled            int              `json:"canceled"` // stopped by the client; neither success nor failure
 	SuccessRatePct      float64          `json:"successRatePct"`
 	TotalHostOps        int              `json:"totalHostOps"`
 	AvgOpsPerRun        float64          `json:"avgOpsPerRun"`
@@ -179,6 +180,8 @@ func ComputeStats(entries []Entry) StatsSummary {
 		case "partial_op_error":
 			s.PartialCaught++
 			isCaught = true
+		case "canceled":
+			s.Canceled++
 		default:
 			s.HardErrors++
 			isHardFailure = true
@@ -215,7 +218,9 @@ func ComputeStats(entries []Entry) StatsSummary {
 		}
 	}
 
-	s.SuccessRatePct = float64(s.CleanSuccesses+s.PartialCaught) * 100 / float64(s.TotalRuns)
+	if finished := s.TotalRuns - s.Canceled; finished > 0 {
+		s.SuccessRatePct = float64(s.CleanSuccesses+s.PartialCaught) * 100 / float64(finished)
+	}
 	s.AvgOpsPerRun = float64(s.TotalHostOps) / float64(s.TotalRuns)
 	s.AvgDurationMs = totalDur / int64(s.TotalRuns)
 	if s.RawOpBytes > s.ResponseBytes {
@@ -271,6 +276,9 @@ func FormatStatsSummary(s StatsSummary) string {
 	fmt.Fprintf(&b, "  - Clean successes          : %d (%.1f%%)\n", s.CleanSuccesses, float64(s.CleanSuccesses)*100/total)
 	fmt.Fprintf(&b, "  - Succeeded w/ caught err  : %d (%.1f%%)\n", s.PartialCaught, float64(s.PartialCaught)*100/total)
 	fmt.Fprintf(&b, "  - Uncaught failures        : %d (%.1f%%)\n", s.HardErrors, float64(s.HardErrors)*100/total)
+	if s.Canceled > 0 {
+		fmt.Fprintf(&b, "  - Canceled by client       : %d (%.1f%%)\n", s.Canceled, float64(s.Canceled)*100/total)
+	}
 	fmt.Fprintf(&b, "  - Host ops compressed      : %d ops across %d turns (%.1f ops/run)\n", s.TotalHostOps, s.TotalRuns, s.AvgOpsPerRun)
 	fmt.Fprintf(&b, "  - Avg execution latency    : %dms\n", s.AvgDurationMs)
 	fmt.Fprintf(&b, "  - State auto-spills (>9.6K): %d (0 disk output.txt spills)\n", s.AutoSpills)

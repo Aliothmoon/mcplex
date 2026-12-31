@@ -261,7 +261,13 @@ func (b *ShellGitBinder) RunArgv(parentCtx context.Context, env *sandbox.Executi
 		}
 	}
 	line := displayArgv(file, argv)
-	if err := b.Policy.CheckCommand(line); err != nil {
+	if idx := inlineScriptIndex(file, argv); idx >= 0 {
+		masked := append([]string(nil), argv...)
+		masked[idx] = "_"
+		if err := b.Policy.CheckInlineScript(line, displayArgv(file, masked), argv[idx]); err != nil {
+			return nil, err
+		}
+	} else if err := b.Policy.CheckCommand(line); err != nil {
 		return nil, err
 	}
 	extraEnv, _ := opts["env"].(map[string]any)
@@ -707,6 +713,44 @@ func maybeSpillWindowsInlineScript(resolvedExe string, argv []string) ([]string,
 		}
 	}
 	return argv, nil
+}
+
+// inlineScriptIndex returns the argv index of the script in `python -c <script>` / `node -e|-p <script>`, or -1.
+func inlineScriptIndex(file string, argv []string) int {
+	base := strings.ToLower(filepath.Base(filepath.ToSlash(file)))
+	base = strings.TrimSuffix(base, ".exe")
+	isPython := base == "python" || base == "python3" || strings.HasPrefix(base, "python3.")
+	if !isPython && base != "node" {
+		return -1
+	}
+	for i := 0; i+1 < len(argv); i++ {
+		a := argv[i]
+		if len(a) < 2 || a[0] != '-' || a == "--" || a == "-m" {
+			return -1
+		}
+		if isPython {
+			switch a {
+			case "-c":
+				return i + 1
+			case "-W", "-X", "--check-hash-based-pycs":
+				i++
+			}
+			continue
+		}
+		switch a {
+		case "-e", "--eval", "-p", "--print", "-pe":
+			return i + 1
+		case "-r", "--require", "--import", "--loader", "--experimental-loader":
+			return -1 // preloaded code is not visible to the guard
+		case "--input-type":
+			i++
+		default:
+			if nodeFlagTakesValue(a) {
+				i++
+			}
+		}
+	}
+	return -1
 }
 
 func nodeFlagTakesValue(flag string) bool {

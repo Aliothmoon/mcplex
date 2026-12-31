@@ -124,7 +124,7 @@ MCPLEX_TOKEN="<你的 --token>" node check.mjs https://mcp.example.com
 | `sh` | 策略受控的 `exec`、`run`（无 shell 引号问题）、`checks`（并发校验池，返回 `{ ok, summary, results: [{ name, command, ok, exitCode, timedOut, durationMs, output }], failures? }`） |
 | `tasks` | 沙箱内后台任务与常驻进程联动：`spawn`、`list`、`status`、`logs`、`wait`（支持 `expect` 正则）、`input`、`kill`、`killAll` |
 | `workspaces` | 多工作区注册表：`primary`、`paths`、`list()`、`get(name)`、`path(name, ...rel)`；全能力支持 `{ workspace }` / `{ workspaces: [...] \| "all" }` 与 `@alias/rel` 寻址（支持 `:ro` 只读挂载） |
-| `state` | 同步 `get`/`set`/`delete`/`keys`/`clear`、隔离命名空间句柄 `ns(name)`（及 `exec` 的 `namespace`/`sessionKey` 入参；单键上限 `2,228,224 B` / 约 `2.1 MiB`，工作区上限 `8 MiB`）及围栏安全键绑定分页 `page(key, n, size?)` |
+| `state` | 同步 `get`/`set`/`delete`/`keys`/`clear`、隔离命名空间句柄 `ns(name)`（及 `exec` 的 `namespace`/`sessionKey` 入参；单键上限 `2,228,224 B` / 约 `2.1 MiB`，每个命名空间上限 `8 MiB`）及围栏安全键绑定分页 `page(key, n, size?)` |
 | `tools` & `mcp` | 内置能力目录 + 下游 MCP 服务器主动 `tools/list` 发现与 stdio/HTTP 代理调用（`mcp.<server>.<tool>(args)`） |
 
 ### 多工作区支持（`--workspace` / `-w` 与 MCP `roots`）

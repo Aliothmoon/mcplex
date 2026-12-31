@@ -287,12 +287,12 @@ func TestTxEditForwardsThirdOptsArgument(t *testing.T) {
 func TestOpBudgetReportsDominantOpAndRecordsCaughtTraces(t *testing.T) {
 	binder := &hintsMockBinder{}
 
-	// 1. Dominant op (fs.stat x 5) should drive the hint even when the 6th call is state.set.
+	// 1. Dominant op (fs.stat x 5) should drive the hint even when the 6th call is fs.read.
 	_, err := Execute(context.Background(), ExecRequest{
 		Cwd: t.TempDir(),
 		Code: `
 			for (let i = 0; i < 5; i++) await fs.stat("f" + i);
-			state.set("summary", { done: true });
+			await fs.read("a.txt");
 		`,
 		MaxOps:  5,
 		Timeout: 5 * time.Second,
@@ -312,7 +312,7 @@ func TestOpBudgetReportsDominantOpAndRecordsCaughtTraces(t *testing.T) {
 			for (let i = 0; i < 3; i++) await fs.stat("f" + i);
 			let caughtSync = "";
 			let caughtAsync = "";
-			try { state.set("k", 1); } catch (e: any) { caughtSync = e.message; }
+			try { fs.exists("k"); } catch (e: any) { caughtSync = e.message; }
 			try { await fs.read("a.txt"); } catch (e: any) { caughtAsync = e.message; }
 			return { caughtSync, caughtAsync };
 		`,
@@ -559,7 +559,7 @@ func TestOpBudgetCaughtLoopCapAndInFlightPromiseAllDominantOp(t *testing.T) {
 			for (let i = 0; i < 3; i++) await fs.stat("f" + i);
 			let caught = 0;
 			for (let i = 0; i < 30; i++) {
-				try { state.set("k", i); } catch (_) { caught++; }
+				try { fs.exists("k"); } catch (_) { caught++; }
 				try { await fs.read("a.txt"); } catch (_) { caught++; }
 			}
 			return caught;

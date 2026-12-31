@@ -136,9 +136,9 @@ throw new Error("boom");`)
 
 func TestChecksOverLimitFailInsteadOfSilentlyDropping(t *testing.T) {
 	eng, ws := newErrWorkspace(t)
-	out, isErr := run(t, eng, ws, `return await sh.checks(Array.from({ length: 13 }, () => "go version"));`)
-	if !isErr || !strings.Contains(out, "BadArgs: sh.checks: max 12 commands per call (got 13); split into batches") {
-		t.Fatalf("expected BadArgs for 13 checks, got:\n%s", out)
+	out, isErr := run(t, eng, ws, `return await sh.checks(Array.from({ length: 33 }, () => "go version"));`)
+	if !isErr || !strings.Contains(out, "BadArgs: sh.checks: max 32 commands per call (got 33); split into batches") {
+		t.Fatalf("expected BadArgs for 33 checks, got:\n%s", out)
 	}
 }
 

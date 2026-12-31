@@ -28,6 +28,7 @@ type PolicyError struct {
 	Target       string
 	Reason       string
 	NoNativeHint bool
+	Hint         string // extra way to proceed, shown before the native-tool hint
 }
 
 func (e *PolicyError) Error() string {
@@ -49,6 +50,9 @@ func (e *PolicyError) Kind() string {
 func (e *PolicyError) Detail() string {
 	d := shortTarget(e.Target) + " — " + e.Reason
 	if e.Decision == DecisionAsk {
+		if e.Hint != "" {
+			d += "; " + e.Hint
+		}
 		if e.NoNativeHint {
 			d += "; requires host confirmation"
 		} else {
@@ -473,6 +477,26 @@ var hostPrivEscPattern = regexp.MustCompile(`(?i)(?:^|[;&|(\n` + "`" + `]\s*)(?:
 // Order: user deny rules > built-in guard (APPROVAL_REQUIRED) > user ask rules > user allow rules.
 // The built-in guard is a best-effort guardrail, not a security boundary (see guards.go).
 func (e *Engine) CheckCommand(cmdLine string) error {
+	return e.checkCommand(cmdLine, matchBuiltinCommandGuard)
+}
+
+// CheckInlineScript is CheckCommand for an interpreter started without a shell (`python -c`, `node -e`).
+// A script that cannot start processes is data, so command guards skip its text (string literals and comments
+// such as "rm -rf /") and only credential/config rules apply; masked is cmdLine with the script blanked.
+// User rules always see the full cmdLine.
+func (e *Engine) CheckInlineScript(cmdLine, masked, script string) error {
+	if inlineScriptMayRunCommands(script) {
+		return e.CheckCommand(cmdLine)
+	}
+	return e.checkCommand(cmdLine, func(string) string {
+		if name := matchBuiltinCommandGuard(masked); name != "" {
+			return name
+		}
+		return matchSecretRules(cmdLine)
+	})
+}
+
+func (e *Engine) checkCommand(cmdLine string, matchGuard func(string) string) error {
 	trimmed := strings.TrimSpace(cmdLine)
 	if trimmed == "" {
 		return errors.New("command cannot be empty")
@@ -481,8 +505,12 @@ func (e *Engine) CheckCommand(cmdLine string) error {
 	if matched && dec == DecisionDeny {
 		return &PolicyError{Decision: DecisionDeny, Action: "command", Target: trimmed, Reason: "settings deny rule"}
 	}
-	if guard := matchBuiltinCommandGuard(trimmed); guard != "" {
-		return e.policyErr(DecisionAsk, "command", trimmed, guard)
+	if guard := matchGuard(trimmed); guard != "" {
+		pErr := e.policyErr(DecisionAsk, "command", trimmed, guard)
+		if guard == guardRecursiveDelete && tempDirRefRE.MatchString(trimmed) {
+			pErr.Hint = "for a temp dir use fs.rm(dir, { recursive: true })"
+		}
+		return pErr
 	}
 	if matched && dec != DecisionAllow {
 		return e.policyErr(dec, "command", trimmed, "settings rule")
@@ -1205,6 +1233,35 @@ func (e *Engine) isInsideWorkspace(realPath string) bool {
 		}
 	}
 	return false
+}
+
+// IsDisposableTempDir reports whether abs is a directory strictly inside the OS temp dir that holds no workspace,
+// so the sandbox may delete it recursively without host approval.
+func (e *Engine) IsDisposableTempDir(abs string) bool {
+	tmp, err := evalSymlinksExisting(os.TempDir())
+	if err != nil {
+		return false
+	}
+	real, err := evalSymlinksExisting(abs)
+	if err != nil {
+		return false
+	}
+	within := func(p, root string) bool {
+		root = strings.TrimSuffix(normalizeComparePath(root), "/")
+		return root != "" && strings.HasPrefix(normalizeComparePath(p), root+"/")
+	}
+	if home := userHomeDir(); home == "" || within(home+"/x", tmp) {
+		return false // TEMP points at the home dir, one of its parents, or a drive root
+	}
+	if !within(real, tmp) || e.isInsideWorkspace(real) {
+		return false
+	}
+	for _, root := range e.workspaceRoots {
+		if within(root, real) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) isTempOrScratch(realPath string) bool {

@@ -14,6 +14,7 @@ import (
 
 // outlineFromSource extracts symbols from in-memory file content (shared by ast.* and edit/tx `symbol` scoping).
 func outlineFromSource(absPath string, raw []byte) ([]SymbolInfo, []string) {
+	raw = displayText(raw)
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lines := strings.Split(text, "\n")
 	ext := strings.ToLower(filepath.Ext(absPath))

@@ -1011,7 +1011,11 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 		return plannedFileWrite{}, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s: no hunks or create content", relPath)
 	}
 
-	rawStr := string(origBytes)
+	srcBytes, form, ok := splitTextForm(origBytes)
+	if !ok {
+		return plannedFileWrite{}, badUTF16Error(relPath)
+	}
+	rawStr := string(srcBytes)
 	crlfCount := strings.Count(rawStr, "\r\n")
 	lfCount := strings.Count(rawStr, "\n")
 	useCRLF := crlfCount > 0 && crlfCount*2 >= lfCount
@@ -1035,7 +1039,7 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 	symsLoaded := false
 	outline := func() []SymbolInfo {
 		if !symsLoaded {
-			syms, symLines = outlineFromSource(absPath, origBytes)
+			syms, symLines = outlineFromSource(absPath, srcBytes)
 			symsLoaded = true
 		}
 		return syms
@@ -1053,7 +1057,7 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 	sep := symbolSep(relPath)
 
 	for hIdx, h := range spec.Hunks {
-		normRepl := strings.ReplaceAll(h.Replacement, "\r\n", "\n")
+		normRepl := form.hunkText(h.Replacement)
 
 		if h.ReplaceSymbol {
 			s, sErr := resolveSymbol(outline(), h.Symbol, relPath)
@@ -1106,7 +1110,7 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 			continue
 		}
 
-		normTarget := strings.ReplaceAll(h.Target, "\r\n", "\n")
+		normTarget := form.hunkText(h.Target)
 		scope := fmt.Sprintf("L%d-%d", h.StartLine, h.EndLine)
 		if h.Symbol != "" {
 			s, sErr := resolveSymbol(outline(), h.Symbol, relPath)
@@ -1135,7 +1139,7 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 		windowText := normText[winStart:winEnd]
 
 		if h.EndTarget != "" {
-			normEnd := strings.ReplaceAll(h.EndTarget, "\r\n", "\n")
+			normEnd := form.hunkText(h.EndTarget)
 			spStart, spEnd, adjRepl, sLine, eLine, bErr := resolveEndTargetHunk(
 				normText, windowText, normTarget, normEnd, normRepl, relPath, scope,
 				h, hIdx, winStart, lineStarts, outline, sep, getPyStates,
@@ -1313,7 +1317,7 @@ func planSingleFile(absPath, relPath string, spec FileEditSpec) (plannedFileWrit
 		existed:      true,
 		mode:         origMode,
 		origBytes:    origBytes,
-		newBytes:     []byte(finalOut),
+		newBytes:     form.encode([]byte(finalOut)),
 		hunksApplied: len(spans),
 		lineDelta:    newLines - oldLines,
 		spanLabels:   spanLabels,

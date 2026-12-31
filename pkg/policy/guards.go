@@ -59,6 +59,13 @@ const (
 // `-C <path>`, `-c k=v`, `--git-dir <dir>`, `--no-pager`, so `git log --grep="push"` never matches `push`.
 const gitPrefix = `(?i:\bgit(?:\.exe)?)(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[a-zA-Z][a-zA-Z-]*(?:[= ](?:"[^"]*"|'[^']*'|\S+))?|-[a-zA-Z]))*\s+`
 
+const (
+	guardRecursiveDelete = "recursive delete"
+	guardCredentials     = "credential access"
+	guardStartupFile     = "shell startup file"
+	guardAgentConfig     = "agent config"
+)
+
 func rule(name, pattern string) commandRule {
 	return commandRule{name: name, re: regexp.MustCompile(pattern)}
 }
@@ -78,15 +85,15 @@ var (
 // shells such as `adb shell "reboot"`, `ssh host "rm -rf /"` or `sh -c "..."` are still caught.
 var rawCommandRules = []commandRule{
 	// --- common: recursive + force deletion (any flag order / spelling) ---
-	rule("recursive delete",
+	rule(guardRecursiveDelete,
 		`(?i)`+delVerbPrefix+`rm(?:\.exe)?\s+`+delMidArgs+`(?:`+rmBothShort+`|`+rmRecFlag+`\s+(?:`+seg+`*\s)?`+rmForceFlag+`|`+rmForceFlag+`\s+(?:`+seg+`*\s)?`+rmRecFlag+`)(?:$|[^a-z0-9_-])`),
-	rule("recursive delete",
+	rule(guardRecursiveDelete,
 		`(?i)`+delVerbPrefix+`(?:remove-item|ri|rmdir|rd|del|erase)(?:\.exe)?\s+`+delMidArgs+psRecOrLong+`\s+(?:`+seg+`*\s)?`+psForceOrLng+`(?:$|[^a-z0-9_-])`),
-	rule("recursive delete",
+	rule(guardRecursiveDelete,
 		`(?i)`+delVerbPrefix+`(?:remove-item|ri|rmdir|rd|del|erase)(?:\.exe)?\s+`+delMidArgs+psForceOrLng+`\s+(?:`+seg+`*\s)?`+psRecOrLong+`(?:$|[^a-z0-9_-])`),
-	rule("recursive delete",
+	rule(guardRecursiveDelete,
 		`(?i)`+delVerbPrefix+`(?:rd|rmdir|del|erase)(?:\.exe)?\s+`+delMidArgs+`(?:/[a-z])*/s(?:/[a-z])*(?:$|[\s"'`+"`"+`;&|)])`),
-	rule("recursive delete",
+	rule(guardRecursiveDelete,
 		`(?i)`+delVerbPrefix+`find(?:\.exe)?\s+`+delMidArgs+`-delete(?:$|[^a-z0-9_-])`),
 	// power off/reboot is checked structurally in containsPowerOrRebootCommand so grep/rg/log patterns like 'vm02|Reboot|shutdown' never false-positive.
 	rule("kills all processes", `(?i)\bkill\s+(?:-[a-z0-9]+\s+)*-1\s*(?:$|[;&|\n])`),
@@ -135,10 +142,10 @@ var rawCommandRules = []commandRule{
 	rule("infra change", `(?i)\b(?:kubectl\s+delete|terraform\s+(?:apply|destroy)|helm\s+uninstall)\b`),
 
 	// --- credentials & self-escalation via shell ---
-	rule("credential access", `(?i)(?:^|[\s"'=:/\\])\.(?:ssh|gnupg|aws|kube)(?:[/\\]|["']|\s|$)|\.git-credentials\b|(?:^|[\s"'/\\])[._]netrc\b|\.docker[/\\]config\.json|\b(?:oauth_creds|mcp_oauth_tokens)\.json\b|\boauth-server(?:[/\\]|["']|\s|$)`),
-	rule("shell startup file", `(?i)(?:>>?\s*|\btee\s+(?:-a\s+)?|\b(?:cp|mv|ln|copy|move|set-content|add-content|out-file)\b`+seg+`*\s)["']?\S*\.(?:bashrc|bash_profile|bash_login|zshrc|zprofile|zshenv|zlogin|profile)\b`),
-	rule("shell startup file", `(?i)(?:>>?\s*|\b(?:set-content|add-content|out-file|copy-item|move-item)\b`+seg+`*\s)["']?\$profile\b`),
-	rule("agent config", `(?i)(?:>>?\s*|\btee\s+(?:-a\s+)?|\b(?:cp|mv|ln|copy|move|set-content|add-content|out-file|copy-item|move-item)\b`+seg+`*\s)["']?\S*[/\\]\.(?:gemini|claude|agents|codex|cursor)[/\\]\S*(?:settings(?:\.local)?\.json|mcp_config\.json|mcp\.json|policy\.json|hooks\.json|config\.toml)`),
+	rule(guardCredentials, `(?i)(?:^|[\s"'=:/\\])\.(?:ssh|gnupg|aws|kube)(?:[/\\]|["']|\s|$)|\.git-credentials\b|(?:^|[\s"'/\\])[._]netrc\b|\.docker[/\\]config\.json|\b(?:oauth_creds|mcp_oauth_tokens)\.json\b|\boauth-server(?:[/\\]|["']|\s|$)`),
+	rule(guardStartupFile, `(?i)(?:>>?\s*|\btee\s+(?:-a\s+)?|\b(?:cp|mv|ln|copy|move|set-content|add-content|out-file)\b`+seg+`*\s)["']?\S*\.(?:bashrc|bash_profile|bash_login|zshrc|zprofile|zshenv|zlogin|profile)\b`),
+	rule(guardStartupFile, `(?i)(?:>>?\s*|\b(?:set-content|add-content|out-file|copy-item|move-item)\b`+seg+`*\s)["']?\$profile\b`),
+	rule(guardAgentConfig, `(?i)(?:>>?\s*|\btee\s+(?:-a\s+)?|\b(?:cp|mv|ln|copy|move|set-content|add-content|out-file|copy-item|move-item)\b`+seg+`*\s)["']?\S*[/\\]\.(?:gemini|claude|agents|codex|cursor)[/\\]\S*(?:settings(?:\.local)?\.json|mcp_config\.json|mcp\.json|policy\.json|hooks\.json|config\.toml)`),
 }
 
 // surfaceCommandRules run against the host-command SURFACE (quoted arguments of non-shell commands stripped),
@@ -178,7 +185,7 @@ var (
 	safePythonInlineFlagRE = regexp.MustCompile(`^-[IuBESsOqvP]*c\s+`)
 	safeNodeInlineFlagRE   = regexp.MustCompile(`^(?:-[ep]+|--eval|--print)\s+`)
 	safeInlineFlagRE       = regexp.MustCompile(`(?i)^(?:-[a-zA-Z]*[cep]|--eval)\s+`)
-	unsafeInlineExecRE     = regexp.MustCompile(`(?i)\b(?:exec|eval|compile|__import__|subprocess|system|popen|spawn|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
+	unsafeInlineExecRE     = regexp.MustCompile(`(?i)\b(?:exec(?:file)?(?:sync)?|(?:os\.)?exec[lv]p?e?|posix_spawnp?|create_subprocess_(?:exec|shell)|eval|compile|__import__|subprocess|system|popen|spawn(?:sync|[lv]p?e?)?|child_process|vm\.run|function\s*\(|runin(?:new|this)?context|os\.exec|backtick)\b|(?:\x60)`)
 	ddOfDevTargetRE        = regexp.MustCompile(`(?i)\bof=["']?(/dev/[^\s"'` + "`" + `;&|]*)["']?`)
 	pwshCmdOrFileRE        = regexp.MustCompile(`(?i)\s-(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|f(?:i(?:l(?:e)?)?)?)(?:\s|:|$)`)
 	pwshVerbTokenRE        = regexp.MustCompile(`(?i)\b(?:pwsh|powershell)(?:\.exe)?\b`)
@@ -1244,6 +1251,31 @@ func maskSafeArgs(cmdLine string, depth int, inUnsafeOutputCtx bool) string {
 	curWS.Reset()
 	flushSeg("")
 	return out.String()
+}
+
+// inlineScriptRunsRE lists every way a Python/Node script reaches a process or dynamic code. It matches bare
+// substrings on purpose: a false positive only means the script text gets the full command scan.
+var inlineScriptRunsRE = regexp.MustCompile(`(?i)exec|eval|spawn|popen|subprocess|system|child_process|startfile|` +
+	`__import__|importlib|builtins|__dict__|getattr|globals\s*\(|vars\s*\(|ctypes|cffi|\bpty\b|pexpect|paramiko|fabric|plumbum|\b(?:import|from)\s+sh\b|` +
+	`function\s*\(\s*["'\x60]|constructor|\bvm\b|binding|dlopen|mainmodule|createrequire|\b(?:require|import)\s*\(\s*[^"'\s)]|["'\x60]\s*\+\s*["'\x60]`)
+
+func inlineScriptMayRunCommands(script string) bool {
+	return inlineScriptRunsRE.MatchString(script)
+}
+
+var tempDirRefRE = regexp.MustCompile(`(?i)\bmktemp\b|\$(?:env:|\{)?(?:TEMP|TMP|TMPDIR)\b|%(?:TEMP|TMP)%|GetTempPath|(?:^|[\s"'=])/tmp/|[\\/]AppData[\\/]Local[\\/]Temp[\\/]`)
+
+// matchSecretRules applies only the credential and self-escalation rules.
+func matchSecretRules(s string) string {
+	for _, r := range rawCommandRules {
+		switch r.name {
+		case guardCredentials, guardStartupFile, guardAgentConfig:
+			if r.re.MatchString(s) {
+				return r.name
+			}
+		}
+	}
+	return ""
 }
 
 func matchRawCommandRules(s string) string {

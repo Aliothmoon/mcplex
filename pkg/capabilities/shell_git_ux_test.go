@@ -483,7 +483,7 @@ func TestMetadataDocDriftAlignment(t *testing.T) {
 		{"fs", []string{"maxBytes?", "encoding?"}},
 		{"search", []string{"detail?"}},
 		{"ast", []string{"Array<FileOutline>"}},
-		{"sh", []string{"max 12 commands", "`compact` defaults to `true`"}},
+		{"sh", []string{"max 32 commands", "`compact` defaults to `true`"}},
 		{"workspaces", []string{"or `null`"}},
 	}
 	for _, tc := range checks {

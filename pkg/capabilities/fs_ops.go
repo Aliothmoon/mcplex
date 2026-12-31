@@ -112,12 +112,20 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 				}
 				return nil, err
 			}
+			remove := os.Remove
 			if info.IsDir() {
 				if entries, _ := os.ReadDir(abs); len(entries) > 0 {
-					if b.Policy != nil && !b.Policy.NativeEscalationHint() {
-						return nil, sandbox.NewHostError(sandbox.KindNeedsApproval, nil, "%s is a non-empty dir — recursive delete requires host confirmation", p)
+					if b.Policy != nil && b.Policy.IsDisposableTempDir(abs) {
+						if !optBool(opts, "recursive", false) {
+							return nil, sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s is a non-empty dir; pass { recursive: true }", p)
+						}
+						remove = os.RemoveAll // unlinks nested symlinks and junctions without descending into them
+					} else {
+						if b.Policy != nil && !b.Policy.NativeEscalationHint() {
+							return nil, sandbox.NewHostError(sandbox.KindNeedsApproval, nil, "%s is a non-empty dir — recursive delete requires host confirmation", p)
+						}
+						return nil, sandbox.NewHostError(sandbox.KindNeedsApproval, nil, "%s is a non-empty dir — recursive delete; run it via native run_command", p)
 					}
-					return nil, sandbox.NewHostError(sandbox.KindNeedsApproval, nil, "%s is a non-empty dir — recursive delete; run it via native run_command", p)
 				}
 			}
 			var preBytes []byte
@@ -125,7 +133,7 @@ func (b *FSSearchBinder) fileOps(env *sandbox.ExecutionEnv) map[string]sandbox.A
 			if captureDel {
 				preBytes, _ = os.ReadFile(abs)
 			}
-			if rmErr := os.Remove(abs); rmErr != nil {
+			if rmErr := remove(abs); rmErr != nil {
 				return nil, rmErr
 			}
 			InvalidateOutlineCache(abs)

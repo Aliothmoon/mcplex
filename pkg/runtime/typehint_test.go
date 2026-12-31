@@ -18,7 +18,7 @@ return topDirs;`)
 		t.Fatalf("expected an error, got: %s", out)
 	}
 	mustContainAll(t, out,
-		"TypeError: Object has no member 'endsWith' (actual type: object {isDir, name, size}, expected string; check the API's return shape)",
+		"TypeError: Object has no member 'endsWith' (actual type: object {isDir, mtimeMs, name, size}, expected string; check the API's return shape)",
 		`at code:2  const topDirs = rootList.filter(x => (x as any).endsWith("/"));`)
 
 	// 2. String (e.g. git.log() output) treated as Array with .map()

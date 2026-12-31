@@ -980,6 +980,14 @@ var stdlibExtraModulesProg = goja.MustCompile("stdlib_modules.js", `(function() 
 		if (typeof mod === "function" || (mod && typeof mod === "object" && "default" in mod)) {
 			return mod;
 		}
+		if (mod === globalThis.fs || mod === globalThis.os) {
+			// Host namespaces resolve aliases and report unknown methods through their Proxy, so forward instead of copying.
+			const hidden = (k) => typeof k === "string" && k.startsWith("_");
+			return new Proxy(mod, {
+				get(t, k) { return k === "default" ? t : k === "then" || hidden(k) ? undefined : t[k]; },
+				has(t, k) { return k === "default" || (!hidden(k) && k in t); },
+			});
+		}
 		const ns = { default: mod };
 		if (mod && typeof mod === "object") {
 			for (const k of Object.getOwnPropertyNames(mod)) {

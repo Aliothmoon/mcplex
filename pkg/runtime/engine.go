@@ -823,7 +823,7 @@ func (e *Engine) RunMCPExec(ctx context.Context, in ExecInput) (text string, isE
 
 	ops := e.totalHostOps.Add(int64(len(res.Traces)))
 	failedOps := countFailedTraces(res.Traces)
-	formatted, autoSpilled := formatSuccessEnvelope(res, store, sid, maxOutBytes)
+	formatted, autoSpilled := formatSuccessEnvelope(res, store, capabilities.SpillScope(sid, normNS), maxOutBytes)
 
 	statusTag := "ok"
 	errCat, errMsg := "", ""
@@ -1345,15 +1345,15 @@ func (e *Engine) writeLiveStatusInternal(st LiveStatus, force bool) {
 	}
 }
 
-func formatSuccessEnvelope(res *sandbox.ExecResult, store *capabilities.StateStore, sessionID string, maxOutBytes int) (string, bool) {
+func formatSuccessEnvelope(res *sandbox.ExecResult, store *capabilities.StateStore, spillScope string, maxOutBytes int) (string, bool) {
 	if maxOutBytes <= 0 {
 		maxOutBytes = output.DefaultInlineMaxBytes
 	}
 	warn := formatWarnings(res.Warnings)
 	if warn == "" {
-		return formatSuccessBody(res, store, sessionID, maxOutBytes)
+		return formatSuccessBody(res, store, spillScope, maxOutBytes)
 	}
-	body, spilled := formatSuccessBody(res, store, sessionID, max(1600, maxOutBytes-len(warn)-2))
+	body, spilled := formatSuccessBody(res, store, spillScope, max(1600, maxOutBytes-len(warn)-2))
 	if i := strings.Index(body, "\n\n"); i >= 0 {
 		return body[:i] + "\n\n" + warn + body[i:], spilled
 	}
@@ -1367,7 +1367,7 @@ func formatWarnings(ws []string) string {
 	return output.TruncateWithByteNotice("Warnings:\n  - "+strings.Join(ws, "\n  - "), 1600)
 }
 
-func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, sessionID string, maxOutBytes int) (string, bool) {
+func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, spillScope string, maxOutBytes int) (string, bool) {
 	header := fmt.Sprintf("[ptc ok | %d host ops | %dms]", len(res.Traces), res.DurationMs)
 	var sections []string
 	sections = append(sections, header)
@@ -1383,7 +1383,7 @@ func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, 
 			sections = append(sections, stdout)
 		} else {
 			autoSpilled = true
-			spillKey := store.SaveAutoSpillForSession(sessionID, stdout)
+			spillKey := store.SaveAutoSpillForSession(spillScope, stdout)
 			if spillKey == "" {
 				sections = append(sections, output.TruncateHeadTailBytes(stdout, avail, ""))
 			} else {
@@ -1422,7 +1422,7 @@ func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, 
 			sections = append(sections, resSection)
 		} else {
 			autoSpilled = true
-			spillKey := store.SaveAutoSpillForSession(sessionID, res.Value)
+			spillKey := store.SaveAutoSpillForSession(spillScope, res.Value)
 			hint := ""
 			avail := totalAvail
 			if spillKey != "" {
@@ -1450,7 +1450,7 @@ func formatSuccessBody(res *sandbox.ExecResult, store *capabilities.StateStore, 
 		} else {
 			spillPayload = rawLogs
 		}
-		spillKey := store.SaveAutoSpillForSession(sessionID, spillPayload)
+		spillKey := store.SaveAutoSpillForSession(spillScope, spillPayload)
 		hint := ""
 		avail := totalAvail
 		if spillKey != "" {

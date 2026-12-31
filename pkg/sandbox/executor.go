@@ -56,6 +56,21 @@ func EffectiveMaxTimeout() time.Duration {
 	return MaxTimeout
 }
 
+const (
+	maxOpsLimit = 5000
+	maxStateOps = 4000 // state.* is in-memory, so it never eats the host I/O budget
+)
+
+// EffectiveMaxOps returns DefaultMaxOps (400) unless overridden via AGY_PTC_MAX_OPS (1..5000).
+func EffectiveMaxOps() int {
+	if raw := strings.TrimSpace(os.Getenv("AGY_PTC_MAX_OPS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			return min(n, maxOpsLimit)
+		}
+	}
+	return DefaultMaxOps
+}
+
 // OpTrace records a single host capability call executed by a guest program.
 type OpTrace struct {
 	Seq        int    `json:"seq"`
@@ -147,6 +162,8 @@ type ExecutionEnv struct {
 	tapStateObj     *goja.Object
 	opSeq           atomic.Int32
 	maxOps          int
+	ioOps           int            // VM-thread only: calls charged to maxOps (everything except state.*)
+	stateOps        int            // VM-thread only: state.* calls, charged to maxStateOps
 	opCounts        map[string]int // VM-thread only: count of dispatched ops per capability within budget
 	budgetRejectOps int            // VM-thread only: count of recorded op-budget rejection traces
 	onOpStart       func(capability, target string, seq int)
@@ -277,12 +294,32 @@ func (env *ExecutionEnv) SetNamespace(ns string, asyncMethods map[string]AsyncHo
 
 const maxBudgetRejectionTraces = 5
 
+// chargeOp counts one call against its budget and returns the rejection message when it is exhausted ("" = allowed).
+// VM-thread only.
+func (env *ExecutionEnv) chargeOp(capability string) string {
+	if strings.HasPrefix(capability, "state.") {
+		env.stateOps++
+		if env.stateOps > maxStateOps {
+			return fmt.Sprintf("op budget exceeded (%d state calls); store one object instead of many keys", maxStateOps)
+		}
+		return ""
+	}
+	env.ioOps++
+	if env.ioOps > env.maxOps {
+		return opBudgetMessage(capability, env.maxOps, env.opCounts)
+	}
+	if env.opCounts == nil {
+		env.opCounts = map[string]int{}
+	}
+	env.opCounts[capability]++
+	return ""
+}
+
 func (env *ExecutionEnv) wrapSync(capability string, fn SyncHostFunc) func(goja.FunctionCall) goja.Value {
 	return func(call goja.FunctionCall) goja.Value {
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
-		if seq > env.maxOps {
-			msg := opBudgetMessage(capability, env.maxOps, env.opCounts)
+		if msg := env.chargeOp(capability); msg != "" {
 			if env.budgetRejectOps < maxBudgetRejectionTraces {
 				env.budgetRejectOps++
 				if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
@@ -301,10 +338,6 @@ func (env *ExecutionEnv) wrapSync(capability string, fn SyncHostFunc) func(goja.
 			}
 			panic(env.newJSHostError(KindError, capability, msg, line, nil))
 		}
-		if env.opCounts == nil {
-			env.opCounts = map[string]int{}
-		}
-		env.opCounts[capability]++
 		exported, argErr := safeExportArgs(env.VM, call.Arguments)
 		if argErr != nil {
 			rethrowIfInterrupted(argErr)
@@ -346,8 +379,7 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 	return func(call goja.FunctionCall) goja.Value {
 		seq := int(env.opSeq.Add(1))
 		line := env.userCallSite()
-		if seq > env.maxOps {
-			msg := opBudgetMessage(capability, env.maxOps, env.opCounts)
+		if msg := env.chargeOp(capability); msg != "" {
 			if env.budgetRejectOps < maxBudgetRejectionTraces {
 				env.budgetRejectOps++
 				if env.vmActiveAsync == 0 || env.asyncWaveTurn != env.loopTurn {
@@ -374,10 +406,6 @@ func (env *ExecutionEnv) wrapAsync(capability string, fn AsyncHostFunc) func(goj
 			}
 			return env.VM.ToValue(promise)
 		}
-		if env.opCounts == nil {
-			env.opCounts = map[string]int{}
-		}
-		env.opCounts[capability]++
 		exported, argErr := safeExportArgs(env.VM, call.Arguments)
 		if argErr != nil {
 			rethrowIfInterrupted(argErr)
@@ -692,7 +720,7 @@ func Execute(parentCtx context.Context, req ExecRequest, binders ...Binder) (res
 	}
 	maxOps := req.MaxOps
 	if maxOps <= 0 {
-		maxOps = DefaultMaxOps
+		maxOps = EffectiveMaxOps()
 	}
 
 	dlCtx, cancel := newExtendableDeadlineCtx(parentCtx, timeout, maxTimeout, timeoutExplicit)
@@ -1184,11 +1212,13 @@ func opBudgetMessage(capability string, maxOps int, counts map[string]int) strin
 	case "fs.rm":
 		return base + "; for recursive directory deletion, use built-in run_command instead of looping fs.rm"
 	case "fs.stat":
-		return base + "; for bulk file sizes/mtimes, use search.glob(\"**/*\", { path: dir, detail: true }) or fs.list(dir, { detail: true }) in 1 call instead of looping fs.stat"
+		return base + "; for bulk file sizes/mtimes, use fs.stat(paths[]), search.glob(\"**/*\", { path: dir, detail: true }) or fs.list(dir, { detail: true }) in 1 call instead of looping fs.stat"
 	case "fs.read":
 		return base + "; for reading many files at once, use fs.cat(paths) or search.rg(...) instead of looping fs.read"
-	case "fs.exists", "fs.existsSync", "fs.list":
-		return base + "; for recursive directory traversal, use fs.tree(dir, depth) or search.glob(\"**/*\", { path: dir, detail: true }) in 1 call instead of recursive fs.list/fs.exists loops"
+	case "fs.exists", "fs.existsSync":
+		return base + "; to check many paths, use fs.stat(paths[]) (null = missing) in 1 call; for directory traversal, use fs.tree(dir, depth) or search.glob(\"**/*\", { path: dir, detail: true })"
+	case "fs.list":
+		return base + "; for recursive directory traversal, use fs.tree(dir, depth) or search.glob(\"**/*\", { path: dir, detail: true }) in 1 call instead of recursive fs.list loops"
 	}
 	return base
 }
@@ -1248,6 +1278,7 @@ var (
 		if (typeof globalThis.fs === "object" && globalThis.fs !== null && typeof globalThis.fs._bytes === "function") {
 			const rawBytes = globalThis.fs._bytes;
 			globalThis.fs.bytes = async (path, opts) => Buffer.from(await rawBytes(path, opts || {}), "base64");
+			Object.defineProperty(globalThis.fs, "_bytes", { enumerable: false });
 		}
 		if (typeof globalThis.state === "object" && globalThis.state !== null && typeof globalThis.state._nsCheck === "function") {
 			const rawState = globalThis.state;
@@ -1300,6 +1331,17 @@ var (
 			};
 		}
 
+		if (typeof globalThis.sh === "object" && globalThis.sh !== null && typeof globalThis.sh.exec === "function") {
+			// sh.bash(cmd) / sh.pwsh(cmd) = sh.exec with that dialect.
+			const rawSh = globalThis.sh;
+			for (const shell of ["bash", "pwsh"]) {
+				const run = (cmd, opts) => cmd !== null && typeof cmd === "object" && !Array.isArray(cmd)
+					? rawSh.exec({ ...cmd, shell })
+					: rawSh.exec(cmd, { ...(opts || {}), shell });
+				Object.defineProperty(rawSh, shell, { value: run, enumerable: false });
+			}
+		}
+
 		const aliasMap = {
 			fs: { readFile: "read", writeFile: "write", readdir: "list", ls: "list", dir: "list", readMany: "cat", readFiles: "cat",
 				mv: "rename", move: "rename", copy: "cp", copyFile: "cp", unlink: "rm", remove: "rm", mkdirp: "mkdir",
@@ -1308,7 +1350,7 @@ var (
 			search: { grep: "rg", find: "glob", files: "glob" },
 			ast: { symbols: "outline", parse: "outline", readSymbol: "read", symbol: "read", getSymbol: "read" },
 			edit: { edit: "apply", patch: "apply" },
-			sh: { bash: "exec", pwsh: "exec", check: "checks", execFile: "run", spawn: "run" },
+			sh: { check: "checks", execFile: "run", spawn: "run" },
 			state: { load: "get", store: "set", del: "delete", remove: "delete" },
 		};
 

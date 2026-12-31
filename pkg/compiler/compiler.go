@@ -18,7 +18,7 @@ import (
 const wrapperPrefixLines = 2
 
 var (
-	importTypeLineRegex    = regexp.MustCompile(`^\s*import\s+type\s+[^;]+;?\s*$`)
+	importTypeLineRegex    = regexp.MustCompile(`^\s*import\s+type\s+[^;]*["'][^;]*;?\s*$`)
 	importDefaultShimRegex = regexp.MustCompile(`^\s*import\s+(?:\*\s+as\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s+["'](?:node:)?(buffer|path(?:/posix|/win32)?|crypto|url|os|process|fs(?:/promises)?|util(?:/types)?|assert(?:/strict)?|zlib|events|querystring|string_decoder|perf_hooks|timers(?:/promises)?|module)["']\s*;?\s*$`)
 	importNamedShimRegex   = regexp.MustCompile(`^\s*import\s*\{([^}]+)\}\s*from\s+["'](?:node:)?(buffer|path(?:/posix|/win32)?|crypto|url|os|process|fs(?:/promises)?|util(?:/types)?|assert(?:/strict)?|zlib|events|querystring|string_decoder|perf_hooks|timers(?:/promises)?|module)["']\s*;?\s*$`)
 
@@ -63,10 +63,11 @@ func Compile(code string, payloads map[string]string) (*CompileResult, error) {
 		return nil, err
 	}
 
-	// Preserve exact 1-to-1 line numbering by rewriting single-line `import type` and sandbox builtin imports
+	// Preserve exact 1-to-1 line numbering by rewriting `import type` and sandbox builtin imports
 	// ONLY on true top-level lines (never inside template literals, block comments, strings, or nested blocks).
 	sanitizedLines := make([]string, len(srcLines))
-	for i, line := range srcLines {
+	for i := 0; i < len(srcLines); i++ {
+		line := srcLines[i]
 		if i < len(lineIsTopLevel) && lineIsTopLevel[i] {
 			if importTypeLineRegex.MatchString(line) {
 				sanitizedLines[i] = "// [type import stripped]"
@@ -74,6 +75,11 @@ func Compile(code string, payloads map[string]string) (*CompileResult, error) {
 			}
 			if rewritten, ok := rewriteBuiltinImportLine(line); ok {
 				sanitizedLines[i] = rewritten
+				continue
+			}
+			if repl, ok := rewriteImportStatement(srcLines[i:]); ok {
+				copy(sanitizedLines[i:], repl)
+				i += len(repl) - 1
 				continue
 			}
 		}
@@ -133,7 +139,7 @@ func Compile(code string, payloads map[string]string) (*CompileResult, error) {
 				addedPayloadsHint = true
 				continue
 			}
-			if !addedImportHint && strings.Contains(msg.Text, "\"import\"") {
+			if !addedImportHint && (strings.Contains(msg.Text, "\"import\"") || isImportLineError(msg, srcLines)) {
 				details = append(details, "  Hint: built-in node:* modules work via import/require; external npm packages or local disk JS modules are not available in the isolated PTC sandbox — use sh.run(\"node\", [...]) instead.")
 				addedImportHint = true
 				continue
@@ -165,6 +171,10 @@ func clampUserLine(esbuildLine, numLines int) int {
 		return numLines
 	}
 	return userLine
+}
+
+func isImportLineError(msg api.Message, srcLines []string) bool {
+	return msg.Location != nil && importStartRegex.MatchString(srcLines[clampUserLine(msg.Location.Line, len(srcLines))-1])
 }
 
 func isHexByte(c byte) bool {
@@ -397,6 +407,9 @@ func rewriteBuiltinImportLine(line string) (string, bool) {
 			p := strings.TrimSpace(part)
 			if p == "" || strings.HasPrefix(p, "type ") {
 				continue
+			}
+			if importDefaultAsName.MatchString(p) {
+				return "", false // rewriteImportStatement splits it into a default import
 			}
 			if idx := strings.Index(p, " as "); idx > 0 {
 				orig := strings.TrimSpace(p[:idx])

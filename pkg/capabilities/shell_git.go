@@ -606,7 +606,7 @@ func (b *ShellGitBinder) runShellWithEncoding(parentCtx context.Context, toolNam
 	return envelope, lossyCount, nil
 }
 
-const maxChecksPerCall = 12
+const maxChecksPerCall = 32
 
 type checkSpec struct {
 	name    string

@@ -20,7 +20,7 @@ func emitFileDiff(hub *events.Hub, sessionID, runID, txID, txPhase, tool, cwd, r
 	if hub == nil || !hub.Active() {
 		return
 	}
-	d := diff.Compute(before, after, existedBefore, existsAfter, diff.DefaultContextLines)
+	d := diff.Compute(displayText(before), displayText(after), existedBefore, existsAfter, diff.DefaultContextLines)
 	kind := events.KindFileUpdate
 	if !existedBefore && existsAfter {
 		kind = events.KindFileCreate

@@ -21,7 +21,8 @@ import (
 
 const (
 	MaxStateEntryBytes   = 2*1024*1024 + 128*1024 // ~2.125 MB per persisted user key (>= MaxSandboxReadBytes + JSON escaping)
-	MaxStateTotalBytes   = 8 * 1024 * 1024        // 8 MB per workspace session (persisted user entries)
+	MaxStateTotalBytes   = 8 * 1024 * 1024        // 8 MB per state namespace (persisted user entries)
+	maxGlobalStateBytes  = 32 * 1024 * 1024       // 32 MB across all namespaces of a workspace store
 	MaxSpillEntryBytes   = 4 * 1024 * 1024        // 4 MB per in-memory auto-spill entry
 	MaxSpillTotalBytes   = 4 * 1024 * 1024        // 4 MB in-memory cap per session for auto-spills
 	maxGlobalSpillPool   = 32 * 1024 * 1024
@@ -74,6 +75,31 @@ func storageKeyForNamespace(ns, key string) (string, error) {
 
 func isNamespacedStorageKey(k string) bool {
 	return strings.HasPrefix(k, stateNamespacePrefix)
+}
+
+// splitStorageKey returns the namespace ("" = default) and user-facing key of a storage key.
+func splitStorageKey(k string) (ns, key string) {
+	rest, ok := strings.CutPrefix(k, stateNamespacePrefix)
+	if !ok {
+		return "", k
+	}
+	ns, key, ok = strings.Cut(rest, ":") // namespaces never contain ':'
+	if !ok {
+		return "", k
+	}
+	return ns, key
+}
+
+const spillScopeSep = "\x00"
+
+// SpillScope keys auto-spills by session and exec namespace, so stdio workers (which all share session "")
+// never read each other's `__last_result`.
+func SpillScope(sessionID, ns string) string {
+	sid := strings.TrimSpace(sessionID)
+	if ns == "" {
+		return sid
+	}
+	return sid + spillScopeSep + ns
 }
 
 type sessionSpillBucket struct {
@@ -245,26 +271,33 @@ func (s *StateStore) Set(key string, val any) error {
 	return err
 }
 
-// SetWithEvict stores a JSON-serializable value under key, automatically evicting the oldest workspace entries
-// in FIFO/LRU order if adding key would exceed MaxStateTotalBytes (8 MB). Returns any evicted key names.
+// SetWithEvict stores a JSON-serializable value under key, evicting the oldest entries of the same namespace
+// if it would exceed MaxStateTotalBytes (8 MB). Returns the evicted key names.
 func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
+	evicted, _, err := s.setWithEvict(key, val)
+	return evicted, err
+}
+
+// setWithEvict also reports how many entries of OTHER namespaces were dropped to keep the whole store
+// within maxGlobalStateBytes (their key names stay private).
+func (s *StateStore) setWithEvict(key string, val any) (evicted []string, foreign int, err error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return nil, errors.New("state key cannot be empty")
+		return nil, 0, errors.New("state key cannot be empty")
 	}
 	if isReservedSpillKey(key) {
-		return nil, fmt.Errorf("state key %q is reserved for automatic output spills (choose a custom key name)", key)
+		return nil, 0, fmt.Errorf("state key %q is reserved for automatic output spills (choose a custom key name)", key)
 	}
 	if val == nil {
 		s.Delete(key)
-		return nil, nil
+		return nil, 0, nil
 	}
 	raw, err := json.Marshal(val)
 	if err != nil {
-		return nil, fmt.Errorf("state value must be JSON-serializable: %w", err)
+		return nil, 0, fmt.Errorf("state value must be JSON-serializable: %w", err)
 	}
 	if len(raw) > MaxStateEntryBytes {
-		return nil, fmt.Errorf("state value for '%s' (%d bytes) exceeds per-key limit (%d bytes / ~2.1 MiB); store a filtered summary or write to a file", key, len(raw), MaxStateEntryBytes)
+		return nil, 0, fmt.Errorf("state value for '%s' (%d bytes) exceeds per-key limit (%d bytes / ~2.1 MiB); store a filtered summary or write to a file", key, len(raw), MaxStateEntryBytes)
 	}
 
 	detached := detachValue(val, raw)
@@ -272,16 +305,21 @@ func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	total := len(raw)
+	ns, _ := splitStorageKey(key)
+	nsTotal, total := len(raw), len(raw)
 	for k, e := range s.entries {
-		if k != key {
-			total += e.Bytes
+		if k == key {
+			continue
+		}
+		total += e.Bytes
+		if kNS, _ := splitStorageKey(k); kNS == ns {
+			nsTotal += e.Bytes
 		}
 	}
-	var evicted []string
-	if total > MaxStateTotalBytes {
+	if nsTotal > MaxStateTotalBytes || total > maxGlobalStateBytes {
 		type cand struct {
 			key      string
+			own      bool
 			reserved bool
 			updated  string
 			seq      int64
@@ -292,8 +330,10 @@ func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
 			if k == key {
 				continue
 			}
+			kNS, _ := splitStorageKey(k)
 			cands = append(cands, cand{
 				key:      k,
+				own:      kNS == ns,
 				reserved: isReservedSpillKey(k),
 				updated:  e.UpdatedAt,
 				seq:      e.Seq,
@@ -312,17 +352,32 @@ func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
 			}
 			return cands[i].key < cands[j].key
 		})
-		for _, c := range cands {
-			if total <= MaxStateTotalBytes {
-				break
-			}
+		drop := func(c cand) {
 			delete(s.entries, c.key)
 			total -= c.bytes
-			evicted = append(evicted, c.key)
+			if c.own {
+				nsTotal -= c.bytes
+				_, name := splitStorageKey(c.key)
+				evicted = append(evicted, name)
+			} else {
+				foreign++
+			}
 		}
-	}
-	if total > MaxStateTotalBytes {
-		return nil, fmt.Errorf("state store total size (%d bytes) exceeds session limit (%d bytes); call state.clear() or state.delete(key)", total, MaxStateTotalBytes)
+		// The namespace's own quota first; then, only if the whole store is still too big, the oldest entries anywhere.
+		rest := cands[:0]
+		for _, c := range cands {
+			if c.own && nsTotal > MaxStateTotalBytes {
+				drop(c)
+				continue
+			}
+			rest = append(rest, c)
+		}
+		for _, c := range rest {
+			if total <= maxGlobalStateBytes {
+				break
+			}
+			drop(c)
+		}
 	}
 
 	s.globalSeq++
@@ -333,7 +388,7 @@ func (s *StateStore) SetWithEvict(key string, val any) ([]string, error) {
 		Seq:       s.globalSeq,
 	}
 	s.dirty = true
-	return evicted, nil
+	return evicted, foreign, nil
 }
 
 func (s *StateStore) getOrCreateBucketLocked(sessionID string) *sessionSpillBucket {
@@ -491,19 +546,24 @@ func (s *StateStore) Keys() []string {
 
 // SetWithEvictInNamespace stores val under key inside ns (empty ns = default workspace scope).
 func (s *StateStore) SetWithEvictInNamespace(ns, key string, val any) ([]string, error) {
+	evicted, _, err := s.setWithEvictInNamespace(ns, key, val)
+	return evicted, err
+}
+
+func (s *StateStore) setWithEvictInNamespace(ns, key string, val any) ([]string, int, error) {
 	normNS, err := ValidateStateNamespace(ns)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	trimmedKey := strings.TrimSpace(key)
 	if isReservedSpillKey(trimmedKey) {
-		return nil, fmt.Errorf("state key %q is reserved for automatic output spills (choose a custom key name)", trimmedKey)
+		return nil, 0, fmt.Errorf("state key %q is reserved for automatic output spills (choose a custom key name)", trimmedKey)
 	}
 	storageKey, err := storageKeyForNamespace(normNS, trimmedKey)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return s.SetWithEvict(storageKey, val)
+	return s.setWithEvict(storageKey, val)
 }
 
 // GetResolvedForSessionInNamespace retrieves key within ns (spill keys always resolve against sessionID).
@@ -594,12 +654,16 @@ func (s *StateStore) KeysForSessionInNamespace(sessionID, ns string) []string {
 	return out
 }
 
-// ClearSessionSpills removes all in-memory auto-spills belonging to sessionID without touching user KV or other sessions.
+// ClearSessionSpills removes all in-memory auto-spills belonging to sessionID (every exec namespace) without touching user KV or other sessions.
 func (s *StateStore) ClearSessionSpills(sessionID string) {
 	sid := strings.TrimSpace(sessionID)
 	s.mu.Lock()
-	delete(s.sessionSpills, sid)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	for scope := range s.sessionSpills {
+		if scope == sid || strings.HasPrefix(scope, sid+spillScopeSep) {
+			delete(s.sessionSpills, scope)
+		}
+	}
 }
 
 // ClearForSession clears flat workspace user KV entries and sessionID's auto-spills without dropping
@@ -817,18 +881,27 @@ type StateBinder struct {
 	Namespace string // optional default namespace isolating ordinary state keys from sibling workers
 }
 
+func (s *StateStore) clearSpillScope(scope string) {
+	s.mu.Lock()
+	delete(s.sessionSpills, scope)
+	s.mu.Unlock()
+}
+
 func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 	defaultNS, nsErr := ValidateStateNamespace(b.Namespace)
 	if nsErr != nil {
 		return sandbox.NewHostError(sandbox.KindBadArgs, nil, "%s", nsErr.Error())
 	}
 
+	// Spills belong to the exec's own namespace, even when read through state.ns(other).
+	spillScope := SpillScope(b.SessionID, defaultNS)
+
 	doGet := func(ns string, args []any) (any, error) {
 		key, err := requireStringArg(args, 0, "key")
 		if err != nil {
 			return nil, err
 		}
-		val, _, ok := b.Store.GetResolvedForSessionInNamespace(b.SessionID, ns, key)
+		val, _, ok := b.Store.GetResolvedForSessionInNamespace(spillScope, ns, key)
 		if !ok {
 			return nil, nil
 		}
@@ -843,7 +916,7 @@ func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 		if len(args) > 1 {
 			val = args[1]
 		}
-		evicted, err := b.Store.SetWithEvictInNamespace(ns, key, val)
+		evicted, foreign, err := b.Store.setWithEvictInNamespace(ns, key, val)
 		if err != nil {
 			return nil, err
 		}
@@ -852,8 +925,11 @@ func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 			out["namespace"] = ns
 		}
 		if len(evicted) > 0 {
-			env.AddWarning(fmt.Sprintf("state.set: auto-evicted %d oldest key(s) (%s) to stay within the 8MB workspace limit", len(evicted), joinLimited(evicted, 5)))
+			env.AddWarning(fmt.Sprintf("state.set: auto-evicted %d oldest key(s) (%s) to stay within the 8MB limit", len(evicted), joinLimited(evicted, 5)))
 			out["evicted"] = evicted
+		}
+		if foreign > 0 {
+			env.AddWarning(fmt.Sprintf("state.set: auto-evicted %d oldest key(s) of other namespaces (32MB store limit)", foreign))
 		}
 		return out, nil
 	}
@@ -862,13 +938,16 @@ func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"deleted": b.Store.DeleteForSessionInNamespace(b.SessionID, ns, key)}, nil
+		return map[string]any{"deleted": b.Store.DeleteForSessionInNamespace(spillScope, ns, key)}, nil
 	}
 	doKeys := func(ns string) any {
-		return b.Store.KeysForSessionInNamespace(b.SessionID, ns)
+		return b.Store.KeysForSessionInNamespace(spillScope, ns)
 	}
 	doClear := func(ns string) any {
-		b.Store.ClearForSessionInNamespace(b.SessionID, ns)
+		b.Store.ClearForSessionInNamespace(spillScope, ns)
+		if ns == defaultNS {
+			b.Store.clearSpillScope(spillScope)
+		}
 		return map[string]any{"ok": true}
 	}
 	doPage := func(ns string, args []any) (any, error) {
@@ -876,10 +955,10 @@ func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 		if err != nil {
 			return nil, err
 		}
-		val, resolvedKey, ok := b.Store.GetResolvedForSessionInNamespace(b.SessionID, ns, key)
+		val, resolvedKey, ok := b.Store.GetResolvedForSessionInNamespace(spillScope, ns, key)
 		if !ok {
 			if explicitKey && key != lastResultKey {
-				return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "key '%s' not found in this workspace (spills are scoped to the session and cwd that produced them, or may have been evicted/cleared)", key)
+				return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "key '%s' not found in this workspace (spills are scoped to the session, namespace and cwd that produced them, or may have been evicted/cleared)", key)
 			}
 			return nil, sandbox.NewHostError(sandbox.KindNotFound, nil, "nothing to page yet (pages the last truncated output)")
 		}
@@ -907,8 +986,12 @@ func (b *StateBinder) Bind(env *sandbox.ExecutionEnv) error {
 			env.AddWarning(fmt.Sprintf("state.page: requested page %d exceeds total %d page(s) for '%s' (size=%d)", origN, len(pages), displayKey, size))
 			return fmt.Sprintf("[end of %s — requested page %d exceeds %d total page(s)]", displayKey, origN, len(pages)), nil
 		}
+		footerNS := ""
+		if ns != defaultNS && !isReservedSpillKey(footerKey) {
+			footerNS = ns
+		}
 		total := pages[len(pages)-1].LastLine
-		return pages[n-1].Text + "\n" + output.PageFooter(pages[n-1], n, len(pages), total, size, footerKey), nil
+		return pages[n-1].Text + "\n" + output.PageFooterInNamespace(pages[n-1], n, len(pages), total, size, footerKey, footerNS), nil
 	}
 	requireNS := func(args []any) (string, error) {
 		raw, err := requireStringArg(args, 0, "namespace")

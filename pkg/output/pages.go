@@ -74,6 +74,15 @@ func Paginate(text string, size int) []Page {
 // "[page 1/4 · lines 1-212 of 890 · next: print(state.page('__result_1', 2)) · last: state.page('__result_1', -1)]".
 // When key is empty, the footer falls back to the keyless state.page(n) form.
 func PageFooter(p Page, index, total, totalLines, size int, key string) string {
+	return PageFooterInNamespace(p, index, total, totalLines, size, key, "")
+}
+
+// PageFooterInNamespace is PageFooter for a value read through state.ns(ns) ("" = plain state.page).
+func PageFooterInNamespace(p Page, index, total, totalLines, size int, key, ns string) string {
+	fn := "state.page"
+	if ns != "" {
+		fn = "state.ns(" + quoteJSKey(ns) + ").page"
+	}
 	keyArg := ""
 	if key != "" {
 		keyArg = quoteJSKey(key) + ", "
@@ -84,9 +93,9 @@ func PageFooter(p Page, index, total, totalLines, size int, key string) string {
 	}
 	f := fmt.Sprintf("[page %d/%d · lines %d-%d of %d", index, total, p.FirstLine, p.LastLine, totalLines)
 	if index < total {
-		f += fmt.Sprintf(" · next: print(state.page(%s%d%s))", keyArg, index+1, sizeArg)
+		f += fmt.Sprintf(" · next: print(%s(%s%d%s))", fn, keyArg, index+1, sizeArg)
 		if index+1 < total {
-			f += fmt.Sprintf(" · last: state.page(%s-1%s)", keyArg, sizeArg)
+			f += fmt.Sprintf(" · last: %s(%s-1%s)", fn, keyArg, sizeArg)
 		}
 	}
 	return f + "]"
